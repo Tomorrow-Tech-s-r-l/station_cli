@@ -99,10 +99,19 @@ export const PB_STATUS_CUTOFF = 5;
 
 // Pack voltage (mV) at/under which the kiosk flags a "low voltage issue" on
 // the battery. Matches BATTERY_V_CUTOFF in
-// firmware/P1TT2C-firmware/App/Inc/config.h. A pack flagged low-voltage that is
-// in PB_STATUS_CUTOFF is skipped by the `slots` auto-charge logic (it only
-// charges plugged-in packs); the operator recovers it with `charge -i N -e true`.
+// firmware/P1TT2C-firmware/App/Inc/config.h. A pack flagged low-voltage is
+// published at 0% and gets its board's charger when no other pack needs it;
+// `charge -i N -e true` charges it at once.
 export const LOW_VOLTAGE_THRESHOLD_MV = 12000;
+
+// Lowest pack voltage a docked, rested pack can have and still be full. Full
+// packs across the fleet rest between 16.4 V and 16.9 V; a pack below this
+// that claims to be full is not, whatever its coulomb counter says.
+export const FULL_REST_VOLTAGE_MV = 16000;
+
+// How long one under-voltage pack keeps a board's idle charger before the
+// next one gets it (see selectChargingSlot, priority 3).
+export const VOLTAGE_RECOVERY_TURN_MS = 20 * 60 * 1000;
 
 // Limits
 export const MINIMUM_BOARD_ADDRESS = 0;

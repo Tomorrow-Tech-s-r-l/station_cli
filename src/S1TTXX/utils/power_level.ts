@@ -1,7 +1,9 @@
 import {
   PB_STATUS_CUTOFF,
   LOW_VOLTAGE_THRESHOLD_MV,
+  FULL_REST_VOLTAGE_MV,
 } from "../../utils/constants";
+import { BatteryChargeParams, isUnprovenFull } from "./battery_info";
 
 /**
  * Calculates the reported power level percentage. This is the number the
@@ -65,9 +67,9 @@ export function calculatePowerLevel(
  * the operator. True when the firmware reports PB_STATUS_CUTOFF, or when the
  * LTC2943 pack voltage is known (> 0) and below the cutoff threshold.
  *
- * Note: the `slots` auto-charge logic only selects plugged-in packs
- * (PB_STATUS_PLUGGED_IN), so a CUTOFF/low-voltage pack is not picked up
- * automatically — recover it manually via `station_cli charge -i <index> -e true`.
+ * Such a pack is published at 0% (reportedPowerLevel) and gets a board's
+ * charger when nothing else needs it (selectChargingSlot, priority 3). To
+ * charge it at once, use `station_cli charge -i <index> -e true`.
  *
  * @param status Raw powerbank firmware status byte (PB_STATUS_*).
  * @param packVoltageMv Pack voltage in mV (0 = unknown / firmware too old).
@@ -82,4 +84,57 @@ export function isLowVoltage(
     status === PB_STATUS_CUTOFF ||
     (mv > 0 && mv < LOW_VOLTAGE_THRESHOLD_MV)
   );
+}
+
+/**
+ * True when the pack's own voltage says it is not full: it reports CUTOFF, or
+ * a known voltage below what a rested full pack shows. Unknown voltage (0)
+ * proves nothing either way.
+ *
+ * @param status Raw powerbank firmware status byte (PB_STATUS_*).
+ * @param packVoltageMv Pack voltage in mV (0 = unknown / firmware too old).
+ */
+export function isUnderVoltage(
+  status: number | undefined,
+  packVoltageMv: number | undefined
+): boolean {
+  const mv = packVoltageMv ?? 0;
+  return status === PB_STATUS_CUTOFF || (mv > 0 && mv < FULL_REST_VOLTAGE_MV);
+}
+
+/**
+ * The percentage published for a docked pack: what the kiosk shows and what
+ * the cloud rents on. `counterLevel` (calculatePowerLevel) stays the number
+ * charge arbitration ranks on; this only refuses to publish a level the pack's
+ * other readings contradict:
+ *
+ *   - a full claim nothing backs up (isUnprovenFull)            -> 0
+ *   - a low-voltage pack (CUTOFF, or a known voltage < 12.0 V)  -> 0
+ *   - a known voltage under FULL_REST_VOLTAGE_MV                -> at most the
+ *     share of the 12.0 V..16.0 V span that voltage covers
+ *
+ * It never raises a level, and a pack at or above FULL_REST_VOLTAGE_MV, or
+ * one that reports no voltage and is not caught by the first rule, is
+ * published exactly as before.
+ *
+ * @param counterLevel Level from calculatePowerLevel, 0..100.
+ * @param info Charge parameters and status as reported by CMD_STATUS.
+ * @param packVoltageMv Pack voltage in mV (0 = unknown / firmware too old).
+ */
+export function reportedPowerLevel(
+  counterLevel: number,
+  info: (Partial<BatteryChargeParams> & { status?: number }) | null | undefined,
+  packVoltageMv: number | undefined
+): number {
+  const mv = packVoltageMv ?? 0;
+  if (isUnprovenFull(info, mv)) return 0;
+  if (isLowVoltage(info?.status, mv)) return 0;
+  if (mv > 0 && mv < FULL_REST_VOLTAGE_MV) {
+    const ceiling = Math.trunc(
+      (100 * (mv - LOW_VOLTAGE_THRESHOLD_MV)) /
+        (FULL_REST_VOLTAGE_MV - LOW_VOLTAGE_THRESHOLD_MV)
+    );
+    return Math.max(0, Math.min(counterLevel, ceiling));
+  }
+  return counterLevel;
 }
