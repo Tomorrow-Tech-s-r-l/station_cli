@@ -73,10 +73,13 @@ export interface PowerBankServer {
   packVoltageMv?: number;
   // True when the pack has a low-voltage issue: firmware reports
   // PB_STATUS_CUTOFF (5), or the LTC2943 pack voltage is below the cutoff
-  // threshold. Surfaced so the kiosk can warn the operator. A CUTOFF pack is
-  // skipped by the `slots` auto-charge logic (which only charges plugged-in
-  // packs), so recovery is started manually via `station_cli charge`.
+  // threshold. Surfaced so the kiosk can warn the operator. powerLevel is
+  // reported as 0 for such a pack, and `slots` gives it a board's charger
+  // when no other pack needs it.
   lowVoltage?: boolean;
+  // True when the pack claims full with no charge counted and no voltage to
+  // check it against (see isUnprovenFull). powerLevel is then reported as 0.
+  chargeUnproven?: boolean;
   // Raw gauge bookkeeping from the pack's STATUS (mAh, coulomb-counter
   // scale; see utils/battery_info.ts). Diagnostic only.
   currentCharge?: number;

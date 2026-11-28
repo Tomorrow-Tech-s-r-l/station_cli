@@ -24,11 +24,16 @@ import { debug } from "../../utils/debug";
 import { selectPort } from "../../utils/port_selector";
 import { isNoRetryMode } from "../../utils/test_modes";
 import { getStatusMessage, getStatusCode } from "../utils/status";
-import { calculatePowerLevel, isLowVoltage } from "../utils/power_level";
+import {
+  calculatePowerLevel,
+  isLowVoltage,
+  reportedPowerLevel,
+} from "../utils/power_level";
 import { selectChargingSlot } from "../utils/charge_schedule";
 import {
   defaultBatteryParams,
   isBatteryInfoValid,
+  isUnprovenFull,
   DEFAULT_TOTAL_CHARGE_MAH,
   DEFAULT_CURRENT_CHARGE_MAH,
   DEFAULT_CUTOFF_CHARGE_MAH,
@@ -440,7 +445,21 @@ export async function runS1TTXXSlots(
                 powerBank: slot.powerBankInfo
                   ? {
                       id: slot.powerBankInfo?.serial,
-                      powerLevel: slot.powerLevel,
+                      // Published level: never one the pack's voltage or
+                      // charge history contradicts, so it is not rented on
+                      // a guess. Charge arbitration above still ranks on
+                      // slot.powerLevel: ranked at 0 such a pack would take
+                      // the board's only charge turn from packs that can
+                      // use it.
+                      powerLevel: reportedPowerLevel(
+                        slot.powerLevel,
+                        slot.powerBankInfo,
+                        slot.packVoltageMv
+                      ),
+                      chargeUnproven: isUnprovenFull(
+                        slot.powerBankInfo,
+                        slot.packVoltageMv
+                      ),
                       status: slot.powerBankInfo?.status,
                       packVoltageMv: slot.packVoltageMv,
                       lowVoltage: isLowVoltage(
@@ -621,6 +640,12 @@ export function registerS1TTXXCommands(program: Command): void {
                 powerBankInfo?.cutoffCharge
               );
               const packVoltageMv = powerBankInfo?.packVoltageMv ?? 0;
+              // Same rule as `slots`, so the two commands never disagree
+              // about one pack.
+              const chargeUnproven = isUnprovenFull(
+                powerBankInfo,
+                packVoltageMv
+              );
 
               const endTime = Date.now();
               const executionTime = endTime - startTime;
@@ -632,7 +657,12 @@ export function registerS1TTXXCommands(program: Command): void {
                 slot: {
                   powerBank: {
                     id: powerBankInfo?.serial,
-                    powerLevel: powerLevel,
+                    powerLevel: reportedPowerLevel(
+                      powerLevel,
+                      powerBankInfo,
+                      packVoltageMv
+                    ),
+                    chargeUnproven,
                     status: powerBankInfo?.status,
                     packVoltageMv: packVoltageMv,
                     lowVoltage: isLowVoltage(

@@ -5,6 +5,8 @@ const assert = require("node:assert/strict");
 
 const {
   isBatteryInfoValid,
+  isUnprovenFull,
+  UNPROVEN_FULL_TOLERANCE_MAH,
   validateBatteryParams,
   defaultBatteryParams,
   DEFAULT_CUTOFF_CHARGE_MAH,
@@ -236,4 +238,130 @@ test("missing or unparseable fields fail instead of throwing", () => {
   assert.equal(isBatteryInfoValid(undefined), false);
   assert.equal(isBatteryInfoValid(null), false);
   assert.equal(isBatteryInfoValid({}), false);
+});
+
+// --- isUnprovenFull -------------------------------------------------------
+// Values below are packs read in the field on 2026-11-28.
+
+test("a pack that went full on the repair value with no voltage is unproven", () => {
+  for (const total of [11673, 11674, 11675, 11676]) {
+    assert.equal(
+      isUnprovenFull(
+        { totalCharge: total, currentCharge: total, cutoffCharge: 10625 },
+        0
+      ),
+      true,
+      `total=${total}`
+    );
+  }
+});
+
+test("it stays unproven after an undock that delivered nothing or little", () => {
+  assert.equal(
+    isUnprovenFull(
+      { totalCharge: 11674, currentCharge: 11500, cutoffCharge: 10625 },
+      undefined
+    ),
+    true
+  );
+});
+
+test("a voltage reading takes the pack out of the rule", () => {
+  // Full and healthy at 16.59 V, sitting on the same anchor.
+  assert.equal(
+    isUnprovenFull(
+      { totalCharge: 11672, currentCharge: 11672, cutoffCharge: 10625 },
+      16590
+    ),
+    false
+  );
+});
+
+test("a pack that counted real charge is not unproven", () => {
+  // Old-firmware packs, no voltage, that were rented for hours.
+  for (const total of [11808, 11987, 12166, 12494, 14125]) {
+    assert.equal(
+      isUnprovenFull(
+        { totalCharge: total, currentCharge: total, cutoffCharge: 10625 },
+        0
+      ),
+      false,
+      `total=${total}`
+    );
+  }
+  assert.equal(
+    isUnprovenFull(
+      {
+        totalCharge: DEFAULT_CURRENT_CHARGE_MAH + UNPROVEN_FULL_TOLERANCE_MAH + 1,
+        currentCharge: 11686,
+        cutoffCharge: 10625,
+      },
+      0
+    ),
+    false
+  );
+});
+
+test("a freshly repaired pack still waiting for its charge turn is not unproven", () => {
+  assert.equal(isUnprovenFull(defaultBatteryParams(), 0), false);
+});
+
+test("a different empty anchor is a different history, not this fault", () => {
+  assert.equal(
+    isUnprovenFull(
+      { totalCharge: 11675, currentCharge: 11675, cutoffCharge: 8691 },
+      0
+    ),
+    false
+  );
+});
+
+test("missing parameters are not unproven", () => {
+  assert.equal(isUnprovenFull(null, 0), false);
+  assert.equal(isUnprovenFull({}, undefined), false);
+});
+
+// --- reportedPowerLevel ---------------------------------------------------
+const { reportedPowerLevel } = require("../../dist/S1TTXX/utils/power_level");
+const full = { totalCharge: 14125, currentCharge: 14125, cutoffCharge: 10625, status: 1 };
+
+test("a healthy full pack is published unchanged", () => {
+  for (const mv of [16000, 16397, 16600, 16860]) {
+    assert.equal(reportedPowerLevel(100, full, mv), 100, `mv=${mv}`);
+  }
+});
+
+test("a pack with no voltage reading is published unchanged", () => {
+  assert.equal(reportedPowerLevel(100, full, 0), 100);
+  assert.equal(reportedPowerLevel(44, { ...full, currentCharge: 12198 }, undefined), 44);
+});
+
+test("a '100%' pack at 4 V is published as 0", () => {
+  assert.equal(reportedPowerLevel(100, full, 4071), 0);
+  assert.equal(reportedPowerLevel(100, full, 3566), 0);
+});
+
+test("a cutoff pack is published as 0", () => {
+  assert.equal(
+    reportedPowerLevel(59, { totalCharge: 14125, currentCharge: 12724, cutoffCharge: 10625, status: 5 }, 0),
+    0
+  );
+});
+
+test("a full claim below the full rest voltage is capped by the voltage", () => {
+  assert.equal(reportedPowerLevel(100, full, 15682), 92);
+  assert.equal(reportedPowerLevel(100, full, 14000), 50);
+  assert.equal(reportedPowerLevel(100, full, 12000), 0);
+});
+
+test("the voltage cap never raises a level", () => {
+  assert.equal(reportedPowerLevel(45, { ...full, status: 3 }, 15107), 45);
+  assert.equal(reportedPowerLevel(35, { ...full, status: 3 }, 14715), 35);
+});
+
+test("an unproven full is published as 0", () => {
+  assert.equal(
+    reportedPowerLevel(100, { totalCharge: 11674, currentCharge: 11674, cutoffCharge: 10625, status: 2 }, 0),
+    0
+  );
 });
