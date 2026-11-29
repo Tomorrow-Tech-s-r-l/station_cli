@@ -1,4 +1,5 @@
 import {
+  DEEP_DISCHARGE_FLOOR_MV,
   FULL_REST_VOLTAGE_MV,
   MAXIMUM_POWERBANK_TO_CHARGE_PER_BOARD,
   PB_STATUS_CHARGING,
@@ -72,9 +73,14 @@ export function selectChargingSlot(
   const turn = Math.floor(
     (options.nowMs ?? Date.now()) / VOLTAGE_RECOVERY_TURN_MS
   );
-  const docked = boardSlots.filter(
-    (slot) => slot.isPowerbankPresent && slot.powerBankInfo
-  );
+  // A pack whose known voltage is under DEEP_DISCHARGE_FLOOR_MV is never
+  // armed here, by any rule, and one that is charging is released: charging
+  // cells taken that low is an operator's decision, not a scan's.
+  const docked = boardSlots.filter((slot) => {
+    if (!slot.isPowerbankPresent || !slot.powerBankInfo) return false;
+    const mv = slot.packVoltageMv ?? 0;
+    return !(mv > 0 && mv < DEEP_DISCHARGE_FLOOR_MV);
+  });
 
   // A pack reporting CHARGING may keep the slot, but not
   // unconditionally: re-confirming whichever slot reports CHARGING

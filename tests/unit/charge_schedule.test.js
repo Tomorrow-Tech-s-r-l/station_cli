@@ -83,13 +83,38 @@ test("idle packs with no voltage reading arm nothing, as before", () => {
   assert.equal(selectChargingSlot(b), -1);
 });
 
-test("an idle '100%' pack at 4 V gets the idle charger", () => {
+test("an idle '100%' pack at 11 V gets the idle charger", () => {
   const b = [
     vpack(0, PB_STATUS_IDLE, 100, 16600),
-    vpack(1, PB_STATUS_IDLE, 100, 4071),
+    vpack(1, PB_STATUS_IDLE, 100, 11071),
     vpack(2, PB_STATUS_IDLE, 100, 16500),
   ];
   assert.equal(selectChargingSlot(b), 1);
+});
+
+// --- Deep-discharge floor -------------------------------------------------
+const { DEEP_DISCHARGE_FLOOR_MV } = require("../../dist/utils/constants");
+
+test("a pack under the deep-discharge floor is never armed, by any rule", () => {
+  const deep = DEEP_DISCHARGE_FLOOR_MV - 1;
+  // Priority 3: the only pack that needs charge sits at 4 V.
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_IDLE, 100, 4071)]), -1);
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_CUTOFF, 59, deep)]), -1);
+  // Priority 2: plugged in, lowest on the counter and on voltage.
+  const b = [vpack(0, PB_STATUS_PLUGGED_IN, 0, 3600), vpack(2, PB_STATUS_PLUGGED_IN, 100, 16600)];
+  for (let t = 0; t < 4; t++) {
+    assert.equal(
+      selectChargingSlot(b, { chargingEnabled: true, nowMs: t * VOLTAGE_RECOVERY_TURN_MS + 1 }),
+      2
+    );
+  }
+  // Priority 1: a charging pack that reads under the floor is released.
+  assert.equal(selectChargingSlot([vpack(3, PB_STATUS_CHARGING, 40, 8508)]), -1);
+});
+
+test("at the deep-discharge floor and with no voltage, packs are charged as before", () => {
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_IDLE, 100, DEEP_DISCHARGE_FLOOR_MV)]), 1);
+  assert.equal(selectChargingSlot([vpack(4, PB_STATUS_CUTOFF, 59, 0)]), 4);
 });
 
 test("a cutoff pack with no voltage reading gets the idle charger", () => {
@@ -104,7 +129,7 @@ test("an idle pack that claims full at 15.7 V gets the idle charger", () => {
 
 test("a plugged-in or charging pack always goes first", () => {
   const b = [
-    vpack(0, PB_STATUS_IDLE, 100, 4071),
+    vpack(0, PB_STATUS_IDLE, 100, 11071),
     { ...pack(1, PB_STATUS_PLUGGED_IN, 40), packVoltageMv: 15000 },
   ];
   assert.equal(selectChargingSlot(b), 1);
@@ -117,7 +142,7 @@ test("a plugged-in or charging pack always goes first", () => {
 
 test("several under-voltage packs take turns by the clock", () => {
   const b = [
-    vpack(0, PB_STATUS_IDLE, 100, 4071),
+    vpack(0, PB_STATUS_IDLE, 100, 11071),
     vpack(2, PB_STATUS_CUTOFF, 59, 0),
     vpack(3, PB_STATUS_IDLE, 100, 16600),
   ];
@@ -134,7 +159,7 @@ test("several under-voltage packs take turns by the clock", () => {
 });
 
 test("charging switched off arms no under-voltage pack either", () => {
-  const b = [vpack(1, PB_STATUS_IDLE, 100, 4071)];
+  const b = [vpack(1, PB_STATUS_IDLE, 100, 11071)];
   assert.equal(selectChargingSlot(b, { chargingEnabled: false }), -1);
 });
 

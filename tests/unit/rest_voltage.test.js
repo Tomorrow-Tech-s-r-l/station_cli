@@ -62,13 +62,29 @@ function scan(store, serial, read, nowMs) {
   };
 }
 
-test("a dead pack that reads the charger rail when armed stays at 0", () => {
-  // Field samples: ~4-8 V with the charger off, ~16.8 V with it on, the
-  // counter back on its full anchor whenever the pack is powered.
+test("the field's dead pack (4-8 V) is never armed and stays at 0", () => {
+  // Field samples with the charger off. Under the deep-discharge floor the
+  // pack is left for an operator, so it is never armed and never reads the
+  // charger rail.
   const off = [
     { status: PLUGGED_IN, mv: 8508, current: 10625, total: 14125 },
     { status: PLUGGED_IN, mv: 8327, current: 10625, total: 14125 },
     { status: IDLE, mv: 4190, current: 14125, total: 14125 },
+  ];
+  const store = {};
+  for (let i = 0; i < 30; i++) {
+    const result = scan(store, "PB0001", off[i % 3], i * SCAN_MS);
+    assert.deepEqual(result, { level: 0, mv: off[i % 3].mv, armed: false }, `scan ${i}`);
+  }
+});
+
+test("a pack that reads the charger rail when armed stays at 0", () => {
+  // Same behaviour as the field's dead packs, above the floor: ~11 V with
+  // the charger off, the rail (~16.8 V) with it on.
+  const off = [
+    { status: PLUGGED_IN, mv: 11508, current: 10625, total: 14125 },
+    { status: PLUGGED_IN, mv: 11327, current: 10625, total: 14125 },
+    { status: IDLE, mv: 10190, current: 14125, total: 14125 },
   ];
   const on = [
     { status: IDLE, mv: 16945, current: 14125, total: 14125 },
