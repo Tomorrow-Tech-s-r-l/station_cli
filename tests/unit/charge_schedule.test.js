@@ -39,8 +39,10 @@ const board = () => [
 ];
 
 test("charging on (default): arms the emptiest plugged-in pack", () => {
-  assert.equal(selectChargingSlot(board()), 1);
-  assert.equal(selectChargingSlot(board(), { chargingEnabled: true }), 1);
+  // The emptiest pack has the even turns of the clock (see the rotation
+  // tests below); with no clock given the default is the current time.
+  assert.equal(selectChargingSlot(board(), { chargingEnabled: true, nowMs: 0 }), 1);
+  assert.ok([0, 1, 3].includes(selectChargingSlot(board())));
 });
 
 test("charging on: a pack already charging keeps the board's slot", () => {
@@ -81,13 +83,38 @@ test("idle packs with no voltage reading arm nothing, as before", () => {
   assert.equal(selectChargingSlot(b), -1);
 });
 
-test("an idle '100%' pack at 4 V gets the idle charger", () => {
+test("an idle '100%' pack at 11 V gets the idle charger", () => {
   const b = [
     vpack(0, PB_STATUS_IDLE, 100, 16600),
-    vpack(1, PB_STATUS_IDLE, 100, 4071),
+    vpack(1, PB_STATUS_IDLE, 100, 11071),
     vpack(2, PB_STATUS_IDLE, 100, 16500),
   ];
   assert.equal(selectChargingSlot(b), 1);
+});
+
+// --- Deep-discharge floor -------------------------------------------------
+const { DEEP_DISCHARGE_FLOOR_MV } = require("../../dist/utils/constants");
+
+test("a pack under the deep-discharge floor is never armed, by any rule", () => {
+  const deep = DEEP_DISCHARGE_FLOOR_MV - 1;
+  // Priority 3: the only pack that needs charge sits at 4 V.
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_IDLE, 100, 4071)]), -1);
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_CUTOFF, 59, deep)]), -1);
+  // Priority 2: plugged in, lowest on the counter and on voltage.
+  const b = [vpack(0, PB_STATUS_PLUGGED_IN, 0, 3600), vpack(2, PB_STATUS_PLUGGED_IN, 100, 16600)];
+  for (let t = 0; t < 4; t++) {
+    assert.equal(
+      selectChargingSlot(b, { chargingEnabled: true, nowMs: t * VOLTAGE_RECOVERY_TURN_MS + 1 }),
+      2
+    );
+  }
+  // Priority 1: a charging pack that reads under the floor is released.
+  assert.equal(selectChargingSlot([vpack(3, PB_STATUS_CHARGING, 40, 8508)]), -1);
+});
+
+test("at the deep-discharge floor and with no voltage, packs are charged as before", () => {
+  assert.equal(selectChargingSlot([vpack(1, PB_STATUS_IDLE, 100, DEEP_DISCHARGE_FLOOR_MV)]), 1);
+  assert.equal(selectChargingSlot([vpack(4, PB_STATUS_CUTOFF, 59, 0)]), 4);
 });
 
 test("a cutoff pack with no voltage reading gets the idle charger", () => {
@@ -102,7 +129,7 @@ test("an idle pack that claims full at 15.7 V gets the idle charger", () => {
 
 test("a plugged-in or charging pack always goes first", () => {
   const b = [
-    vpack(0, PB_STATUS_IDLE, 100, 4071),
+    vpack(0, PB_STATUS_IDLE, 100, 11071),
     { ...pack(1, PB_STATUS_PLUGGED_IN, 40), packVoltageMv: 15000 },
   ];
   assert.equal(selectChargingSlot(b), 1);
@@ -115,7 +142,7 @@ test("a plugged-in or charging pack always goes first", () => {
 
 test("several under-voltage packs take turns by the clock", () => {
   const b = [
-    vpack(0, PB_STATUS_IDLE, 100, 4071),
+    vpack(0, PB_STATUS_IDLE, 100, 11071),
     vpack(2, PB_STATUS_CUTOFF, 59, 0),
     vpack(3, PB_STATUS_IDLE, 100, 16600),
   ];
@@ -132,6 +159,69 @@ test("several under-voltage packs take turns by the clock", () => {
 });
 
 test("charging switched off arms no under-voltage pack either", () => {
-  const b = [vpack(1, PB_STATUS_IDLE, 100, 4071)];
+  const b = [vpack(1, PB_STATUS_IDLE, 100, 11071)];
   assert.equal(selectChargingSlot(b, { chargingEnabled: false }), -1);
+});
+
+// --- Priority 2: no pack holds the charger for good ------------------------
+const at = (b, turn) =>
+  selectChargingSlot(b, { chargingEnabled: true, nowMs: turn * VOLTAGE_RECOVERY_TURN_MS + 1 });
+
+test("plugged-in packs tied on level take turns by the clock", () => {
+  // Old pack firmware: full packs stay PLUGGED_IN. Slot 2 has the lowest raw
+  // counter, which used to win every scan.
+  const b = [
+    pack(0, PB_STATUS_PLUGGED_IN, 100, 14125),
+    pack(2, PB_STATUS_PLUGGED_IN, 100, 11675),
+    pack(5, PB_STATUS_PLUGGED_IN, 100, 14125),
+  ];
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((t) => at(b, t)), [0, 2, 5, 0, 2, 5]);
+  // Stable within one turn.
+  assert.equal(
+    selectChargingSlot(b, { chargingEnabled: true, nowMs: 2 * VOLTAGE_RECOVERY_TURN_MS - 1 }),
+    2
+  );
+});
+
+test("a frozen pack that reads lowest does not hold the charger", () => {
+  // Slot 1 reads 0% on every scan and never leaves PLUGGED_IN.
+  const b = [
+    pack(0, PB_STATUS_PLUGGED_IN, 100, 14125),
+    pack(1, PB_STATUS_PLUGGED_IN, 0, 10625),
+    pack(3, PB_STATUS_PLUGGED_IN, 60, 12725),
+  ];
+  assert.deepEqual([0, 1, 2, 3].map((t) => at(b, t)), [1, 0, 1, 3]);
+  // Once another pack answers its turn it is CHARGING and keeps the charger.
+  b[2] = pack(3, PB_STATUS_CHARGING, 60, 12725);
+  assert.deepEqual([0, 1, 2, 3].map((t) => at(b, t)), [3, 3, 3, 3]);
+});
+
+test("an under-voltage plugged-in pack wins and keeps the charger until 16.0 V", () => {
+  // Counter on its full anchor at 15.67 V, next to packs that are really full
+  // and one that reads lower on the counter but shows no voltage problem.
+  const full = (i) => ({ ...pack(i, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 16600 });
+  const b = [
+    full(0),
+    { ...pack(1, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 15670 },
+    full(2),
+  ];
+  for (const t of [0, 1, 2, 3]) assert.equal(at(b, t), 1, `plugged in, turn ${t}`);
+
+  // Armed: CHARGING with the counter still at full. It keeps the slot.
+  b[1] = { ...pack(1, PB_STATUS_CHARGING, 100, 14125), packVoltageMv: 15970 };
+  for (const t of [0, 1, 2, 3]) assert.equal(at(b, t), 1, `charging, turn ${t}`);
+
+  // At 16.0 V it lets go, and the other two take turns as before.
+  b[1] = { ...pack(1, PB_STATUS_CHARGING, 100, 14125), packVoltageMv: 16000 };
+  assert.deepEqual([0, 1, 2, 3].map((t) => at(b, t)), [0, 2, 0, 2]);
+});
+
+test("an under-voltage pack goes before a lower counter, but not every turn", () => {
+  // Slot 4 reads lower on the counter and reports no voltage: it may need
+  // charge too, so the under-voltage pack shares the clock with it.
+  const b = [
+    { ...pack(1, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 15670 },
+    pack(4, PB_STATUS_PLUGGED_IN, 40, 12025),
+  ];
+  assert.deepEqual([0, 1, 2, 3].map((t) => at(b, t)), [1, 4, 1, 4]);
 });
