@@ -15,6 +15,12 @@ export interface ChargeCandidate {
   powerLevel: number;
   packVoltageMv?: number;
   needsCharging: boolean;
+  /**
+   * Leave this pack unarmed for this scan, so the next one reads its voltage
+   * with the charger off (see rest_voltage.ts). A pack that reports CHARGING
+   * and still needs charge keeps the charger regardless.
+   */
+  holdOff?: boolean;
 }
 
 export interface ChargeScheduleOptions {
@@ -140,9 +146,10 @@ export function selectChargingSlot(
   if (chargingSlotIndex === -1) {
     const pool = docked.filter(
       (slot) =>
-        slot.powerBankInfo.status === PB_STATUS_PLUGGED_IN ||
+        !slot.holdOff &&
+        (slot.powerBankInfo.status === PB_STATUS_PLUGGED_IN ||
         (slot.powerBankInfo.status === PB_STATUS_CHARGING &&
-          voltageNeedsCharge(slot))
+          voltageNeedsCharge(slot)))
     );
     const open = pool.filter((slot) => !provenFull(slot));
     const candidates = open.length > 0 ? open : pool;
@@ -175,6 +182,7 @@ export function selectChargingSlot(
   if (chargingSlotIndex === -1) {
     const underVoltage = docked.filter(
       (slot) =>
+        !slot.holdOff &&
         slot.powerBankInfo.status !== PB_STATUS_CHARGING &&
         slot.powerBankInfo.status !== PB_STATUS_PLUGGED_IN &&
         isUnderVoltage(slot.powerBankInfo.status, slot.packVoltageMv)

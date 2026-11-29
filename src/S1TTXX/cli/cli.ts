@@ -31,6 +31,15 @@ import {
 } from "../utils/power_level";
 import { selectChargingSlot } from "../utils/charge_schedule";
 import {
+  RestingVoltage,
+  REST_RECORD_KEEP_MS,
+  RestStore,
+  loadRestStore,
+  nextRestRecord,
+  restingVoltage,
+  saveRestStore,
+} from "../utils/rest_voltage";
+import {
   defaultBatteryParams,
   isBatteryInfoValid,
   isUnprovenFull,
@@ -271,6 +280,13 @@ export async function runS1TTXXSlots(
     const chargeCommand = new ChargeCommand(service);
     const setBatteryInfoCommand = new SetBatteryInfoCommand(service);
 
+    // What the last scan armed, and each pack's last voltage with its charger
+    // off: a reading taken on an armed pack may be the charger rail, not the
+    // cells (see rest_voltage.ts).
+    const restStore = loadRestStore();
+    const nextRestStore: RestStore = {};
+    const seenSerials = new Set<string>();
+
     for (let i = 0; i <= getMaximumBoardAddress(); i++) {
       try {
         const response = await command.execute(i);
@@ -288,6 +304,8 @@ export async function runS1TTXXSlots(
               powerLevel: number;
               packVoltageMv: number;
               needsCharging: boolean;
+              holdOff: boolean;
+              resting: RestingVoltage | null;
             }> = [];
 
             for (let j = 0; j <= MAXIMUM_SLOT_ADDRESS; j++) {
@@ -296,6 +314,7 @@ export async function runS1TTXXSlots(
               let powerLevel = 0;
               let packVoltageMv = 0;
               let needsCharging = false;
+              let resting: RestingVoltage | null = null;
 
               if (isPowerbankPresent) {
                 // Retry the read before giving up on the slot. A slot whose
@@ -380,7 +399,13 @@ export async function runS1TTXXSlots(
                       parseInt(powerBankInfo?.totalCharge) || 0;
                     const cutoffCharge =
                       parseInt(powerBankInfo?.cutoffCharge) || 0;
-                    packVoltageMv = powerBankInfo?.packVoltageMv ?? 0;
+                    resting = restingVoltage(
+                      powerBankInfo?.packVoltageMv,
+                      powerBankInfo?.status,
+                      restStore[powerBankInfo?.serial],
+                      startTime
+                    );
+                    packVoltageMv = resting.mv;
 
                     powerLevel = calculatePowerLevel(
                       currentCharge,
@@ -420,6 +445,8 @@ export async function runS1TTXXSlots(
                 powerLevel,
                 packVoltageMv,
                 needsCharging,
+                holdOff: resting?.holdOff ?? false,
+                resting,
               });
             }
 
@@ -438,6 +465,17 @@ export async function runS1TTXXSlots(
                 await chargeCommand.execute(
                   mapBoardToSlot(i, slot.slotIndex),
                   shouldCharge
+                );
+              }
+
+              const serial = slot.powerBankInfo?.serial;
+              if (serial && slot.resting) {
+                seenSerials.add(serial);
+                nextRestStore[serial] = nextRestRecord(
+                  slot.resting,
+                  restStore[serial],
+                  shouldCharge,
+                  startTime
                 );
               }
 
@@ -526,6 +564,18 @@ export async function runS1TTXXSlots(
         continue;
       }
     }
+
+    // Packs this scan could not read (a board that did not answer) keep their
+    // record for a day; a pack that has left the station is then forgotten.
+    for (const [serial, record] of Object.entries(restStore)) {
+      if (
+        !seenSerials.has(serial) &&
+        startTime - record.restAtMs < REST_RECORD_KEEP_MS
+      ) {
+        nextRestStore[serial] = record;
+      }
+    }
+    saveRestStore(nextRestStore);
 
     const endTime = Date.now();
     const executionTime = endTime - startTime;
@@ -639,9 +689,15 @@ export function registerS1TTXXCommands(program: Command): void {
                 powerBankInfo?.totalCharge,
                 powerBankInfo?.cutoffCharge
               );
-              const packVoltageMv = powerBankInfo?.packVoltageMv ?? 0;
-              // Same rule as `slots`, so the two commands never disagree
-              // about one pack.
+              // Same rules as `slots`, so the two commands never disagree
+              // about one pack: a pack `slots` left armed is judged on its
+              // last voltage with the charger off. Read-only here.
+              const packVoltageMv = restingVoltage(
+                powerBankInfo?.packVoltageMv,
+                powerBankInfo?.status,
+                loadRestStore()[powerBankInfo?.serial],
+                startTime
+              ).mv;
               const chargeUnproven = isUnprovenFull(
                 powerBankInfo,
                 packVoltageMv
