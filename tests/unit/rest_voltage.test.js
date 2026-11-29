@@ -203,18 +203,20 @@ test("a different pack in the same slot does not inherit the record", () => {
 });
 
 test("state locations: XDG, then the kiosk's directory, then home", () => {
-  const home = "/home/kiosk";
+  // Built with path.join, as the code does: the separator is the platform's.
+  const home = path.join("/", "home", "kiosk");
+  const kiosk = path.join("/", "var", "lib", "k");
   assert.deepEqual(
-    restStoreLocations({}, home, "/var/lib/k").map((l) => [l.dir, l.createParents]),
+    restStoreLocations({}, home, kiosk).map((l) => [l.dir, l.createParents]),
     [
-      ["/var/lib/k/station-cli", false],
-      ["/home/kiosk/.local/share/.station-cli", true],
-      ["/home/kiosk/.local/state/station-cli", true],
+      [path.join(kiosk, "station-cli"), false],
+      [path.join(home, ".local", "share", ".station-cli"), true],
+      [path.join(home, ".local", "state", "station-cli"), true],
     ]
   );
   assert.equal(
-    restStoreLocations({ XDG_STATE_HOME: "/x" }, home, "/var/lib/k")[0].dir,
-    "/x/station-cli"
+    restStoreLocations({ XDG_STATE_HOME: "/x" }, home, kiosk)[0].dir,
+    path.join("/x", "station-cli")
   );
   assert.deepEqual(restStorePaths({ STATION_CLI_CHARGE_STATE_FILE: "/tmp/s.json" }, home), [
     { file: "/tmp/s.json", createParents: true },
