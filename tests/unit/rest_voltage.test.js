@@ -15,6 +15,7 @@ const {
   restKey,
   restStoreLocations,
   restStorePaths,
+  rearmBlocked,
 } = require("../../dist/S1TTXX/utils/rest_voltage");
 const { selectChargingSlot } = require("../../dist/S1TTXX/utils/charge_schedule");
 const {
@@ -54,6 +55,7 @@ function scan(store, serial, read, nowMs, slotIndex = 0) {
           packVoltageMv: resting.mv,
           needsCharging: counterLevel < 100,
           holdOff: resting.holdOff,
+          rearmBlocked: rearmBlocked(store[key], nowMs),
         },
       ],
       { chargingEnabled: true, nowMs }
@@ -162,9 +164,14 @@ test("the store survives a round trip and a bad file reads as empty", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rest-store-"));
   const file = path.join(dir, "nested", "charge_scan.json");
   assert.deepEqual(loadRestStore(file), {});
-  const store = { PB0001: { armed: true, restMv: 4190, restAtMs: 123 } };
+  const store = { PB0001: { armed: true, restMv: 4190, restAtMs: 123, armedAtMs: 100 } };
   saveRestStore(store, file);
   assert.deepEqual(loadRestStore(file), store);
+  // A record written before armedAtMs existed loads with it unknown (0).
+  fs.writeFileSync(file, '{"1:PB0001": {"armed": false, "restMv": 0, "restAtMs": 5}}');
+  assert.deepEqual(loadRestStore(file), {
+    "1:PB0001": { armed: false, restMv: 0, restAtMs: 5, armedAtMs: 0 },
+  });
   fs.writeFileSync(file, '{"PB0001": {"armed": "yes"}, "PB0002": 7');
   assert.deepEqual(loadRestStore(file), {});
   fs.writeFileSync(file, '{"PB0001": {"armed": "yes"}, "PB0002": null}');
@@ -240,7 +247,9 @@ test("the default directory failing falls through to the kiosk's directory", () 
   const kiosk = path.join(root, "var-lib-kiosk");
   fs.mkdirSync(kiosk);
   const candidates = restStorePaths({}, home, kiosk);
-  const store = { [restKey(1, "PB0001")]: { armed: true, restMv: 11200, restAtMs: 5 } };
+  const store = {
+    [restKey(1, "PB0001")]: { armed: true, restMv: 11200, restAtMs: 5, armedAtMs: 5 },
+  };
   const { result, lines } = captureStderr(() => saveRestStore(store, candidates));
   assert.equal(result, path.join(kiosk, "station-cli", "charge_scan.json"));
   assert.deepEqual(lines, []);
@@ -261,4 +270,53 @@ test("the kiosk's directory is not created when it does not exist", () => {
   assert.match(lines[0], /could not write the charge scan state/);
   assert.match(lines[0], /STATION_CLI_CHARGE_STATE_FILE/);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("a full pack with no voltage is switched on once per turn, not every other scan", () => {
+  // Measured on a station (old pack firmware, 100% on the counter, no
+  // voltage): armed -> IDLE at the next read; disarmed -> PLUGGED_IN again.
+  // 0.5.6 armed it on every PLUGGED_IN read, i.e. every other scan, and each
+  // switch-on wrote a charge cycle to the pack's flash.
+  const SCAN = 140_000; // ~2 min 20 s between kiosk scans
+  const T0 = Date.UTC(2026, 10, 29, 17, 1, 45); // real clock: 0 means "unknown"
+  const store = {};
+  let armed = false;
+  let switchOns = 0;
+  const scans = Math.round((2 * 60 * 60 * 1000) / SCAN); // two hours
+  for (let i = 0; i < scans; i++) {
+    const read = { status: armed ? IDLE : PLUGGED_IN, mv: 0, current: 14125, total: 14125 };
+    const result = scan(store, "PB0025", read, T0 + i * SCAN);
+    if (result.armed && !armed) switchOns++;
+    assert.equal(result.level, 100, `scan ${i}`);
+    armed = result.armed;
+  }
+  // One switch-on per 20-minute turn: 6 in two hours, instead of ~26.
+  const turns = Math.ceil((scans * SCAN) / VOLTAGE_RECOVERY_TURN_MS);
+  assert.ok(switchOns >= turns - 1 && switchOns <= turns, `switch-ons: ${switchOns}`);
+});
+
+test("a full no-voltage pack that keeps taking charge is not interrupted", () => {
+  // Armed, it reports CHARGING (it took 1 A in the field): priority 1 keeps it,
+  // and staying armed is not a new switch-on.
+  const SCAN = 140_000;
+  const store = {};
+  const plugged = { status: PLUGGED_IN, mv: 0, current: 14125, total: 14125 };
+  assert.equal(scan(store, "PB0011", plugged, 0).armed, true);
+  for (let i = 1; i < 20; i++) {
+    const charging = { status: CHARGING, mv: 0, current: 13000 + i * 20, total: 14125 };
+    assert.equal(scan(store, "PB0011", charging, i * SCAN).armed, true, `scan ${i}`);
+  }
+  assert.equal(store[restKey(0, "PB0011")].armedAtMs, 0);
+});
+
+test("rearmBlocked: only a switch-on within the last turn blocks", () => {
+  const T = VOLTAGE_RECOVERY_TURN_MS;
+  assert.equal(rearmBlocked(undefined, 1000), false);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 0 }, 1000), false);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 1000 + T - 1), true);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 1000 + T), false);
+  // Still armed: keeping it armed switches nothing on.
+  assert.equal(rearmBlocked({ armed: true, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 2000), false);
+  // A clock that went backwards does not block.
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 5000 }, 1000), false);
 });

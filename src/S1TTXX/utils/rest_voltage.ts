@@ -29,6 +29,11 @@ export interface RestRecord {
   restMv: number;
   /** When restMv was read (ms since epoch). */
   restAtMs: number;
+  /**
+   * When a scan last switched this pack's charger on from off (ms since
+   * epoch, 0 = not known). See rearmBlocked.
+   */
+  armedAtMs?: number;
 }
 
 export type RestStore = Record<string, RestRecord>;
@@ -80,9 +85,34 @@ export function nextRestRecord(
   armed: boolean,
   nowMs: number
 ): RestRecord {
+  const armedAtMs =
+    armed && !previous?.armed ? nowMs : previous?.armedAtMs ?? 0;
   return resting.fresh || !previous
-    ? { armed, restMv: resting.mv, restAtMs: nowMs }
-    : { armed, restMv: previous.restMv, restAtMs: previous.restAtMs };
+    ? { armed, restMv: resting.mv, restAtMs: nowMs, armedAtMs }
+    : { armed, restMv: previous.restMv, restAtMs: previous.restAtMs, armedAtMs };
+}
+
+/**
+ * True when switching this pack's charger on now would be a second switch-on
+ * within one VOLTAGE_RECOVERY_TURN_MS. A pack the last scan left armed is
+ * not blocked: keeping it armed switches nothing on.
+ *
+ * Why: old pack firmware counts a charge cycle, in flash, every time its
+ * charger is switched on. A pack full on its counter goes IDLE as soon as it
+ * is armed and back to PLUGGED_IN once disarmed, so arming it whenever it
+ * reports PLUGGED_IN switched it on every other scan: about 300 cycle writes
+ * a day per pack, measured on a station. The scheduler uses this to give such
+ * a pack one switch-on per turn.
+ */
+export function rearmBlocked(
+  record: RestRecord | undefined,
+  nowMs: number
+): boolean {
+  if (!record || record.armed) return false;
+  const armedAt = record.armedAtMs ?? 0;
+  if (armedAt <= 0) return false;
+  const age = nowMs - armedAt;
+  return age >= 0 && age < VOLTAGE_RECOVERY_TURN_MS;
 }
 
 /** How long `slots` remembers a pack it no longer sees. */
@@ -172,6 +202,9 @@ export function loadRestStore(
             armed: record.armed,
             restMv: record.restMv as number,
             restAtMs: record.restAtMs as number,
+            armedAtMs: Number.isFinite(record.armedAtMs)
+              ? (record.armedAtMs as number)
+              : 0,
           };
         }
       }

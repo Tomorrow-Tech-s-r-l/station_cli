@@ -36,6 +36,7 @@ import {
   RestStore,
   loadRestStore,
   nextRestRecord,
+  rearmBlocked,
   restKey,
   restingVoltage,
   saveRestStore,
@@ -306,6 +307,7 @@ export async function runS1TTXXSlots(
               packVoltageMv: number;
               needsCharging: boolean;
               holdOff: boolean;
+              rearmBlocked: boolean;
               resting: RestingVoltage | null;
             }> = [];
 
@@ -447,6 +449,12 @@ export async function runS1TTXXSlots(
                 packVoltageMv,
                 needsCharging,
                 holdOff: resting?.holdOff ?? false,
+                rearmBlocked:
+                  powerBankInfo !== null &&
+                  rearmBlocked(
+                    restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
+                    startTime
+                  ),
                 resting,
               });
             }
