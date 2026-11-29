@@ -12,6 +12,10 @@ const {
   nextRestRecord,
   loadRestStore,
   saveRestStore,
+  restKey,
+  restStoreLocations,
+  restStorePaths,
+  rearmBlocked,
 } = require("../../dist/S1TTXX/utils/rest_voltage");
 const { selectChargingSlot } = require("../../dist/S1TTXX/utils/charge_schedule");
 const {
@@ -29,7 +33,8 @@ const SCAN_MS = 2 * 60 * 1000;
  * One `slots` scan of a board holding a single pack, as cli.ts does it:
  * returns what is published and whether the pack is left armed.
  */
-function scan(store, serial, read, nowMs) {
+function scan(store, serial, read, nowMs, slotIndex = 0) {
+  const key = restKey(slotIndex, serial);
   const info = {
     serial,
     status: read.status,
@@ -37,7 +42,7 @@ function scan(store, serial, read, nowMs) {
     totalCharge: read.total,
     cutoffCharge: 10625,
   };
-  const resting = restingVoltage(read.mv, read.status, store[serial], nowMs);
+  const resting = restingVoltage(read.mv, read.status, store[key], nowMs);
   const counterLevel = calculatePowerLevel(read.current, read.total, 10625);
   const armed =
     selectChargingSlot(
@@ -50,11 +55,12 @@ function scan(store, serial, read, nowMs) {
           packVoltageMv: resting.mv,
           needsCharging: counterLevel < 100,
           holdOff: resting.holdOff,
+          rearmBlocked: rearmBlocked(store[key], nowMs),
         },
       ],
       { chargingEnabled: true, nowMs }
     ) === 0;
-  store[serial] = nextRestRecord(resting, store[serial], armed, nowMs);
+  store[key] = nextRestRecord(resting, store[key], armed, nowMs);
   return {
     level: reportedPowerLevel(counterLevel, info, resting.mv),
     mv: resting.mv,
@@ -158,12 +164,159 @@ test("the store survives a round trip and a bad file reads as empty", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rest-store-"));
   const file = path.join(dir, "nested", "charge_scan.json");
   assert.deepEqual(loadRestStore(file), {});
-  const store = { PB0001: { armed: true, restMv: 4190, restAtMs: 123 } };
+  const store = { PB0001: { armed: true, restMv: 4190, restAtMs: 123, armedAtMs: 100 } };
   saveRestStore(store, file);
   assert.deepEqual(loadRestStore(file), store);
+  // A record written before armedAtMs existed loads with it unknown (0).
+  fs.writeFileSync(file, '{"1:PB0001": {"armed": false, "restMv": 0, "restAtMs": 5}}');
+  assert.deepEqual(loadRestStore(file), {
+    "1:PB0001": { armed: false, restMv: 0, restAtMs: 5, armedAtMs: 0 },
+  });
   fs.writeFileSync(file, '{"PB0001": {"armed": "yes"}, "PB0002": 7');
   assert.deepEqual(loadRestStore(file), {});
   fs.writeFileSync(file, '{"PB0001": {"armed": "yes"}, "PB0002": null}');
   assert.deepEqual(loadRestStore(file), {});
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("packs sharing a serial keep separate records", () => {
+  // Uninitialised packs all report the same unreadable serial.
+  const serial = "\uFFFD".repeat(10);
+  const store = {};
+  const armedRead = { status: IDLE, mv: 16800, current: 14125, total: 14125 };
+  const low = { status: IDLE, mv: 11200, current: 14125, total: 14125 };
+  const full = { status: IDLE, mv: 16600, current: 14125, total: 14125 };
+  // Slot 1 is low and gets armed; slot 6 is full and is not.
+  assert.equal(scan(store, serial, low, 0, 1).armed, true);
+  assert.equal(scan(store, serial, full, 0, 6).armed, false);
+  assert.equal(Object.keys(store).length, 2);
+  // Next scan: slot 1 reads the rail and is judged on its stored 11.2 V;
+  // slot 6 is read live and stays full.
+  assert.equal(scan(store, serial, armedRead, SCAN_MS, 1).mv, 11200);
+  const six = scan(store, serial, { ...full, mv: 16580 }, SCAN_MS, 6);
+  assert.deepEqual(six, { level: 100, mv: 16580, armed: false });
+});
+
+test("a different pack in the same slot does not inherit the record", () => {
+  assert.notEqual(restKey(3, "PB0001"), restKey(3, "PB0002"));
+  assert.notEqual(restKey(3, "PB0001"), restKey(4, "PB0001"));
+});
+
+test("state locations: XDG, then the kiosk's directory, then home", () => {
+  const home = "/home/kiosk";
+  assert.deepEqual(
+    restStoreLocations({}, home, "/var/lib/k").map((l) => [l.dir, l.createParents]),
+    [
+      ["/var/lib/k/station-cli", false],
+      ["/home/kiosk/.local/share/.station-cli", true],
+      ["/home/kiosk/.local/state/station-cli", true],
+    ]
+  );
+  assert.equal(
+    restStoreLocations({ XDG_STATE_HOME: "/x" }, home, "/var/lib/k")[0].dir,
+    "/x/station-cli"
+  );
+  assert.deepEqual(restStorePaths({ STATION_CLI_CHARGE_STATE_FILE: "/tmp/s.json" }, home), [
+    { file: "/tmp/s.json", createParents: true },
+  ]);
+});
+
+/** A home whose ~/.local cannot hold directories, as on a station. */
+function stationLikeHome() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rest-home-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  // A file where the directory should be: mkdir fails even for root.
+  fs.writeFileSync(path.join(home, ".local"), "");
+  return { root, home };
+}
+
+function captureStderr(fn) {
+  const original = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(" "));
+  try {
+    return { result: fn(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+
+test("the default directory failing falls through to the kiosk's directory", () => {
+  const { root, home } = stationLikeHome();
+  const kiosk = path.join(root, "var-lib-kiosk");
+  fs.mkdirSync(kiosk);
+  const candidates = restStorePaths({}, home, kiosk);
+  const store = {
+    [restKey(1, "PB0001")]: { armed: true, restMv: 11200, restAtMs: 5, armedAtMs: 5 },
+  };
+  const { result, lines } = captureStderr(() => saveRestStore(store, candidates));
+  assert.equal(result, path.join(kiosk, "station-cli", "charge_scan.json"));
+  assert.deepEqual(lines, []);
+  assert.deepEqual(loadRestStore(candidates), store);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("the kiosk's directory is not created when it does not exist", () => {
+  const { root, home } = stationLikeHome();
+  const kiosk = path.join(root, "missing");
+  const { result, lines } = captureStderr(() =>
+    saveRestStore({}, restStorePaths({}, home, kiosk))
+  );
+  assert.equal(result, null);
+  assert.equal(fs.existsSync(kiosk), false);
+  // A failed write is reported, not swallowed.
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /could not write the charge scan state/);
+  assert.match(lines[0], /STATION_CLI_CHARGE_STATE_FILE/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("a full pack with no voltage is switched on once per turn, not every other scan", () => {
+  // Measured on a station (old pack firmware, 100% on the counter, no
+  // voltage): armed -> IDLE at the next read; disarmed -> PLUGGED_IN again.
+  // 0.5.6 armed it on every PLUGGED_IN read, i.e. every other scan, and each
+  // switch-on wrote a charge cycle to the pack's flash.
+  const SCAN = 140_000; // ~2 min 20 s between kiosk scans
+  const T0 = Date.UTC(2026, 10, 29, 17, 1, 45); // real clock: 0 means "unknown"
+  const store = {};
+  let armed = false;
+  let switchOns = 0;
+  const scans = Math.round((2 * 60 * 60 * 1000) / SCAN); // two hours
+  for (let i = 0; i < scans; i++) {
+    const read = { status: armed ? IDLE : PLUGGED_IN, mv: 0, current: 14125, total: 14125 };
+    const result = scan(store, "PB0025", read, T0 + i * SCAN);
+    if (result.armed && !armed) switchOns++;
+    assert.equal(result.level, 100, `scan ${i}`);
+    armed = result.armed;
+  }
+  // One switch-on per 20-minute turn: 6 in two hours, instead of ~26.
+  const turns = Math.ceil((scans * SCAN) / VOLTAGE_RECOVERY_TURN_MS);
+  assert.ok(switchOns >= turns - 1 && switchOns <= turns, `switch-ons: ${switchOns}`);
+});
+
+test("a full no-voltage pack that keeps taking charge is not interrupted", () => {
+  // Armed, it reports CHARGING (it took 1 A in the field): priority 1 keeps it,
+  // and staying armed is not a new switch-on.
+  const SCAN = 140_000;
+  const store = {};
+  const plugged = { status: PLUGGED_IN, mv: 0, current: 14125, total: 14125 };
+  assert.equal(scan(store, "PB0011", plugged, 0).armed, true);
+  for (let i = 1; i < 20; i++) {
+    const charging = { status: CHARGING, mv: 0, current: 13000 + i * 20, total: 14125 };
+    assert.equal(scan(store, "PB0011", charging, i * SCAN).armed, true, `scan ${i}`);
+  }
+  assert.equal(store[restKey(0, "PB0011")].armedAtMs, 0);
+});
+
+test("rearmBlocked: only a switch-on within the last turn blocks", () => {
+  const T = VOLTAGE_RECOVERY_TURN_MS;
+  assert.equal(rearmBlocked(undefined, 1000), false);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 0 }, 1000), false);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 1000 + T - 1), true);
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 1000 + T), false);
+  // Still armed: keeping it armed switches nothing on.
+  assert.equal(rearmBlocked({ armed: true, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 2000), false);
+  // A clock that went backwards does not block.
+  assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 5000 }, 1000), false);
 });

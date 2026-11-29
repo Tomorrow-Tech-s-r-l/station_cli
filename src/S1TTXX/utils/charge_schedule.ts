@@ -22,6 +22,12 @@ export interface ChargeCandidate {
    * and still needs charge keeps the charger regardless.
    */
   holdOff?: boolean;
+  /**
+   * Switching this pack on now would be its second switch-on within one turn
+   * (see rearmBlocked in rest_voltage.ts). Only consulted for a pack with no
+   * voltage reading whose counter reads full: see priority 2.
+   */
+  rearmBlocked?: boolean;
 }
 
 export interface ChargeScheduleOptions {
@@ -150,9 +156,21 @@ export function selectChargingSlot(
   //   - the others, except those proven full: odd turns, in rotation, so a
   //     first choice that never responds cannot keep them out.
   if (chargingSlotIndex === -1) {
+    // A pack full on its counter with no voltage reading has nothing to show
+    // it needs charge but may still take some (seen in the field: such packs
+    // took 1 A and up to 999 mAh when armed). On old pack firmware it goes
+    // IDLE as soon as it is armed and PLUGGED_IN again once disarmed, and
+    // each switch-on is a cycle written to its flash. It gets one switch-on
+    // per turn: a pack that keeps taking charge reports CHARGING and is kept
+    // by priority 1.
+    const onceATurn = (slot: ChargeCandidate) =>
+      slot.rearmBlocked === true &&
+      (slot.packVoltageMv ?? 0) <= 0 &&
+      !counterNeedsCharge(slot);
     const pool = docked.filter(
       (slot) =>
         !slot.holdOff &&
+        !onceATurn(slot) &&
         (slot.powerBankInfo.status === PB_STATUS_PLUGGED_IN ||
         (slot.powerBankInfo.status === PB_STATUS_CHARGING &&
           voltageNeedsCharge(slot)))

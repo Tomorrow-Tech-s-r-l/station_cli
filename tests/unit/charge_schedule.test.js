@@ -225,3 +225,29 @@ test("an under-voltage pack goes before a lower counter, but not every turn", ()
   ];
   assert.deepEqual([0, 1, 2, 3].map((t) => at(b, t)), [1, 4, 1, 4]);
 });
+
+// --- Once-a-turn switch-on for full packs with no voltage -------------------
+test("a blocked full no-voltage pack is skipped; the charger goes to another pack", () => {
+  const blocked = { ...pack(1, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 0, rearmBlocked: true };
+  const other = { ...pack(4, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 0 };
+  for (let t = 0; t < 4; t++) {
+    assert.equal(
+      selectChargingSlot([blocked, other], { chargingEnabled: true, nowMs: t * VOLTAGE_RECOVERY_TURN_MS + 1 }),
+      4
+    );
+  }
+  // Alone on its board, it leaves the charger idle until its turn comes round.
+  assert.equal(selectChargingSlot([blocked]), -1);
+});
+
+test("the once-a-turn rule leaves packs that show a need for charge alone", () => {
+  // Counter below full: it asks for charge itself.
+  const counting = { ...pack(1, PB_STATUS_PLUGGED_IN, 70, 13075), packVoltageMv: 0, rearmBlocked: true };
+  assert.equal(selectChargingSlot([counting]), 1);
+  // A voltage under 16.0 V: the voltage rules decide.
+  const low = { ...pack(2, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 15600, rearmBlocked: true };
+  assert.equal(selectChargingSlot([low]), 2);
+  // Charging: priority 1 keeps it whatever the record says.
+  const charging = { ...pack(3, PB_STATUS_CHARGING, 90, 13775), packVoltageMv: 0, rearmBlocked: true };
+  assert.equal(selectChargingSlot([charging]), 3);
+});

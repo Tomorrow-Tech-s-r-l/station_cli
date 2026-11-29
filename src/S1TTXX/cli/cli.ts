@@ -36,6 +36,8 @@ import {
   RestStore,
   loadRestStore,
   nextRestRecord,
+  rearmBlocked,
+  restKey,
   restingVoltage,
   saveRestStore,
 } from "../utils/rest_voltage";
@@ -285,7 +287,7 @@ export async function runS1TTXXSlots(
     // cells (see rest_voltage.ts).
     const restStore = loadRestStore();
     const nextRestStore: RestStore = {};
-    const seenSerials = new Set<string>();
+    const seenKeys = new Set<string>();
 
     for (let i = 0; i <= getMaximumBoardAddress(); i++) {
       try {
@@ -305,6 +307,7 @@ export async function runS1TTXXSlots(
               packVoltageMv: number;
               needsCharging: boolean;
               holdOff: boolean;
+              rearmBlocked: boolean;
               resting: RestingVoltage | null;
             }> = [];
 
@@ -402,7 +405,7 @@ export async function runS1TTXXSlots(
                     resting = restingVoltage(
                       powerBankInfo?.packVoltageMv,
                       powerBankInfo?.status,
-                      restStore[powerBankInfo?.serial],
+                      restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
                       startTime
                     );
                     packVoltageMv = resting.mv;
@@ -446,6 +449,12 @@ export async function runS1TTXXSlots(
                 packVoltageMv,
                 needsCharging,
                 holdOff: resting?.holdOff ?? false,
+                rearmBlocked:
+                  powerBankInfo !== null &&
+                  rearmBlocked(
+                    restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
+                    startTime
+                  ),
                 resting,
               });
             }
@@ -470,10 +479,11 @@ export async function runS1TTXXSlots(
 
               const serial = slot.powerBankInfo?.serial;
               if (serial && slot.resting) {
-                seenSerials.add(serial);
-                nextRestStore[serial] = nextRestRecord(
+                const key = restKey(mapBoardToSlot(i, slot.slotIndex), serial);
+                seenKeys.add(key);
+                nextRestStore[key] = nextRestRecord(
                   slot.resting,
-                  restStore[serial],
+                  restStore[key],
                   shouldCharge,
                   startTime
                 );
@@ -567,12 +577,12 @@ export async function runS1TTXXSlots(
 
     // Packs this scan could not read (a board that did not answer) keep their
     // record for a day; a pack that has left the station is then forgotten.
-    for (const [serial, record] of Object.entries(restStore)) {
+    for (const [key, record] of Object.entries(restStore)) {
       if (
-        !seenSerials.has(serial) &&
+        !seenKeys.has(key) &&
         startTime - record.restAtMs < REST_RECORD_KEEP_MS
       ) {
-        nextRestStore[serial] = record;
+        nextRestStore[key] = record;
       }
     }
     saveRestStore(nextRestStore);
@@ -695,7 +705,9 @@ export function registerS1TTXXCommands(program: Command): void {
               const packVoltageMv = restingVoltage(
                 powerBankInfo?.packVoltageMv,
                 powerBankInfo?.status,
-                loadRestStore()[powerBankInfo?.serial],
+                loadRestStore()[
+                  restKey(parseInt(options.index), powerBankInfo?.serial)
+                ],
                 startTime
               ).mv;
               const chargeUnproven = isUnprovenFull(
