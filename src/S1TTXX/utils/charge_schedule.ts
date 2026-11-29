@@ -2,7 +2,9 @@ import {
   MAXIMUM_POWERBANK_TO_CHARGE_PER_BOARD,
   PB_STATUS_CHARGING,
   PB_STATUS_PLUGGED_IN,
+  VOLTAGE_RECOVERY_TURN_MS,
 } from "../../utils/constants";
+import { isUnderVoltage } from "./power_level";
 
 /** One slot of one board, as `slots` sees it after reading the board. */
 export interface ChargeCandidate {
@@ -23,6 +25,8 @@ export interface ChargeScheduleOptions {
    * all charging on the board within one scan.
    */
   chargingEnabled: boolean;
+  /** Wall-clock time in ms, for the under-voltage rotation. Default: now. */
+  nowMs?: number;
 }
 
 /**
@@ -130,6 +134,31 @@ export function selectChargingSlot(
 
     if (lowestChargeSlot !== null) {
       chargingSlotIndex = lowestChargeSlot.slotIndex;
+    }
+  }
+
+  // Priority 3: the board's charger is idle. Give it to a pack whose voltage
+  // says it is not full but whose status keeps it out of the two rules above
+  // (CUTOFF, or IDLE on a counter that claims full). Such a pack never asks
+  // for a turn by itself, so without this it sits docked and flat for ever.
+  // CMD_SET_CHARGE drives the pack's charge pin directly, whatever its state
+  // machine believes. It only ever takes a charger nothing else wants, and
+  // several such packs take turns by the clock so one that never recovers
+  // cannot keep the others waiting.
+  if (chargingSlotIndex === -1) {
+    const underVoltage = boardSlots.filter(
+      (slot) =>
+        slot.isPowerbankPresent &&
+        slot.powerBankInfo &&
+        slot.powerBankInfo.status !== PB_STATUS_CHARGING &&
+        slot.powerBankInfo.status !== PB_STATUS_PLUGGED_IN &&
+        isUnderVoltage(slot.powerBankInfo.status, slot.packVoltageMv)
+    );
+    if (underVoltage.length > 0) {
+      const turn = Math.floor(
+        (options.nowMs ?? Date.now()) / VOLTAGE_RECOVERY_TURN_MS
+      );
+      chargingSlotIndex = underVoltage[turn % underVoltage.length].slotIndex;
     }
   }
 

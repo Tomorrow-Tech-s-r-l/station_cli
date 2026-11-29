@@ -72,6 +72,12 @@ export const MIN_PLAUSIBLE_CHARGE_SPAN_MAH = 1000;
 // and does need repairing.
 export const CHARGE_OVERSHOOT_TOLERANCE_MAH = 200;
 
+// How close to the repair value a pack's full anchor may sit and still count
+// as "full declared with no charge counted" (see isUnprovenFull). Packs seen
+// in the field in this state read 11672..11676 against a written 11675: the
+// counter moves a few counts in the seconds before the charger gives up.
+export const UNPROVEN_FULL_TOLERANCE_MAH = 10;
+
 // The wire fields are uint16 (see SetBatteryInfoCommand's payload layout).
 export const MAX_CHARGE_FIELD_MAH = 65535;
 
@@ -111,6 +117,46 @@ export function isBatteryInfoValid(
     cutoff < total &&
     total - cutoff >= MIN_PLAUSIBLE_CHARGE_SPAN_MAH &&
     current <= total + CHARGE_OVERSHOOT_TOLERANCE_MAH
+  );
+}
+
+/**
+ * True when a pack claims to be full but nothing shows it ever took charge.
+ *
+ * The `slots` repair writes defaultBatteryParams(): counter at
+ * DEFAULT_CURRENT_CHARGE_MAH (30%), full anchor at DEFAULT_TOTAL_CHARGE_MAH.
+ * Pack firmware before 3.1 then re-learns its full anchor the moment the
+ * charger reports "full" (`flashData.totalCap = acr_mAh`), however little was
+ * counted. A pack whose cells cannot take charge — or that was already full —
+ * ends the first charge turn within seconds, so its full anchor lands on the
+ * repair value and it reads 100% from then on. The anchor is the evidence: a
+ * pack that had really charged would have counted its way far above it.
+ *
+ * Only a pack that reports no voltage is judged this way. With a voltage the
+ * pack can be checked directly, and a healthy full pack sitting on this anchor
+ * (seen in the field at 16.6 V) must not be hidden.
+ *
+ * The caller reports such a pack as 0% so it is not rented on a guess. It
+ * clears by itself: a charge turn that really counts moves the anchor up.
+ * A good pack caught here by mistake is released by writing it explicit
+ * charge values with `initialize-powerbank` (the defaults would put it back
+ * on the repair value, and so back here).
+ *
+ * @param params Charge parameters as reported by CMD_STATUS.
+ * @param packVoltageMv Pack voltage in mV (0 = unknown / firmware too old).
+ */
+export function isUnprovenFull(
+  params: Partial<BatteryChargeParams> | null | undefined,
+  packVoltageMv: number | undefined
+): boolean {
+  if ((packVoltageMv ?? 0) > 0) return false;
+
+  const total = toMah(params?.totalCharge);
+  const cutoff = toMah(params?.cutoffCharge);
+
+  return (
+    cutoff === DEFAULT_CUTOFF_CHARGE_MAH &&
+    Math.abs(total - DEFAULT_CURRENT_CHARGE_MAH) <= UNPROVEN_FULL_TOLERANCE_MAH
   );
 }
 
