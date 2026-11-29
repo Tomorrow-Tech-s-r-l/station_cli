@@ -125,6 +125,13 @@ export const FULL_REST_VOLTAGE_MV = 16000;
 // its turn keeps the charger past it.
 export const VOLTAGE_RECOVERY_TURN_MS = 20 * 60 * 1000;
 
+// Longest a pack that reports CHARGING, and gives nothing else to judge it
+// by, keeps its board's charger (see selectChargingSlot, priority 1). Old
+// pack firmware reads full on its counter while it still takes charge, so
+// the counter cannot release it; this cap does, should its status stick at
+// CHARGING. A full charge of the 3500 mAh pack at ~1 A takes 3.5 to 4 h.
+export const CHARGE_HOLD_MAX_MS = 4 * 60 * 60 * 1000;
+
 // Limits
 export const MINIMUM_BOARD_ADDRESS = 0;
 // The S0TTXX gateway bridges a single OEM main board; commands relay to

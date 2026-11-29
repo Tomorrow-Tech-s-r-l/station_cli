@@ -1,4 +1,5 @@
 import {
+  CHARGE_HOLD_MAX_MS,
   DEEP_DISCHARGE_FLOOR_MV,
   FULL_REST_VOLTAGE_MV,
   MAXIMUM_POWERBANK_TO_CHARGE_PER_BOARD,
@@ -28,6 +29,12 @@ export interface ChargeCandidate {
    * voltage reading whose counter reads full: see priority 2.
    */
   rearmBlocked?: boolean;
+  /**
+   * How long this pack has been armed without a break, in ms, as recorded by
+   * the charge scan state (rest_voltage.ts). Undefined when not known: no
+   * state, or the last scan did not arm it.
+   */
+  armedForMs?: number;
 }
 
 export interface ChargeScheduleOptions {
@@ -123,11 +130,30 @@ export function selectChargingSlot(
     (slot.packVoltageMv ?? 0) >= FULL_REST_VOLTAGE_MV &&
     !counterNeedsCharge(slot);
 
-  // First, keep a powerbank that is charging AND still needs to be
+  // Old pack firmware reads full on its counter (currentCharge >= its own,
+  // wrong, totalCharge; powerLevel 100) while it still takes charge: seen in
+  // the field, packs at 13725 against a full mark of 13593 charging at ~1 A.
+  // The counter rule above released every such pack one scan after it went
+  // CHARGING, and the charger moved on to packs that take nothing. A voltage
+  // read while charging includes the charger's own and does not show the
+  // pack full either. So a pack that reports CHARGING keeps the charger until
+  // it stops reporting CHARGING (its charger reports full) or until
+  // CHARGE_HOLD_MAX_MS after it was switched on, which still releases a pack
+  // whose status is stuck. Without the charge scan state (armedForMs
+  // unknown) the counter and voltage rules apply, as before.
+  const chargingHold = (slot: ChargeCandidate) =>
+    slot.armedForMs !== undefined &&
+    slot.armedForMs >= 0 &&
+    slot.armedForMs < CHARGE_HOLD_MAX_MS;
+
+  // First, keep a powerbank that is charging AND still needs to be: by its
+  // counter, by a voltage under FULL_REST_VOLTAGE_MV, or by the hold above.
   for (const slot of docked) {
     if (
       slot.powerBankInfo.status === PB_STATUS_CHARGING &&
-      counterNeedsCharge(slot)
+      (counterNeedsCharge(slot) ||
+        voltageNeedsCharge(slot) ||
+        chargingHold(slot))
     ) {
       chargingSlotIndex = slot.slotIndex;
       break;
