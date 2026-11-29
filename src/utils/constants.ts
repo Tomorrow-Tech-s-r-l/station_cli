@@ -109,8 +109,9 @@ export const LOW_VOLTAGE_THRESHOLD_MV = 12000;
 // that claims to be full is not, whatever its coulomb counter says.
 export const FULL_REST_VOLTAGE_MV = 16000;
 
-// How long one under-voltage pack keeps a board's idle charger before the
-// next one gets it (see selectChargingSlot, priority 3).
+// How long one pack is offered a board's charger before the next one is
+// (see selectChargingSlot, priorities 2 and 3). A pack that goes CHARGING on
+// its turn keeps the charger past it.
 export const VOLTAGE_RECOVERY_TURN_MS = 20 * 60 * 1000;
 
 // Limits

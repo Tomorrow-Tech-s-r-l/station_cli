@@ -1,4 +1,5 @@
 import {
+  FULL_REST_VOLTAGE_MV,
   MAXIMUM_POWERBANK_TO_CHARGE_PER_BOARD,
   PB_STATUS_CHARGING,
   PB_STATUS_PLUGGED_IN,
@@ -39,11 +40,15 @@ export function selectChargingSlot(
 ): number {
   if (!options.chargingEnabled) return -1;
 
-  // Phase 2: Determine which slot (if any) should charge
-  // Rule: Only ONE powerbank per board can charge at a time
-  // Priority 1: Keep powerbanks that are already charging (PB_STATUS_CHARGING)
-  // Priority 2: If no powerbank is charging, charge the one with lowest currentCharge among PB_STATUS_PLUGGED_IN
-  // Note: Powerbanks in PB_STATUS_IDLE (finished charging) are excluded from charging
+  // Which slot (if any) should charge. Only ONE powerbank per board can
+  // charge at a time.
+  //   Priority 1: a pack that is CHARGING and whose counter is still short
+  //               of full keeps the charger.
+  //   Priority 2: otherwise one PLUGGED_IN pack gets it. A pack whose known
+  //               voltage is under FULL_REST_VOLTAGE_MV goes first, then the
+  //               lowest counter level. No pack holds it for good: see below.
+  //   Priority 3: otherwise an under-voltage pack in any other status.
+  // Packs in PB_STATUS_IDLE (finished charging) are only reached by 3.
   let chargingSlotIndex = -1;
 
   // The one-per-board rule is enforced structurally: chargingSlotIndex
@@ -57,6 +62,13 @@ export function selectChargingSlot(
         " but the selection logic below can only arm one slot per board"
     );
   }
+
+  const turn = Math.floor(
+    (options.nowMs ?? Date.now()) / VOLTAGE_RECOVERY_TURN_MS
+  );
+  const docked = boardSlots.filter(
+    (slot) => slot.isPowerbankPresent && slot.powerBankInfo
+  );
 
   // A pack reporting CHARGING may keep the slot, but not
   // unconditionally: re-confirming whichever slot reports CHARGING
@@ -72,7 +84,7 @@ export function selectChargingSlot(
   //      climbing past totalCharge while the charger tops off a pack
   //      that is already full, so currentCharge >= totalCharge means
   //      "stop".
-  const stillNeedsCharge = (slot: ChargeCandidate) => {
+  const counterNeedsCharge = (slot: ChargeCandidate) => {
     if (!slot.needsCharging) return false;
     const currentCharge = parseInt(slot.powerBankInfo?.currentCharge) || 0;
     const totalCharge = parseInt(slot.powerBankInfo?.totalCharge) || 0;
@@ -80,60 +92,75 @@ export function selectChargingSlot(
     return true;
   };
 
+  // The pack's own voltage says it is not full, whatever its counter claims.
+  // Seen in the field: PLUGGED_IN at 15.67 V with the counter sitting on its
+  // full anchor, charging at 1 A the moment it was armed by hand.
+  const voltageNeedsCharge = (slot: ChargeCandidate) => {
+    const mv = slot.packVoltageMv ?? 0;
+    return mv > 0 && mv < FULL_REST_VOLTAGE_MV;
+  };
+
+  // Counter and voltage agree that the pack is full.
+  const provenFull = (slot: ChargeCandidate) =>
+    (slot.packVoltageMv ?? 0) >= FULL_REST_VOLTAGE_MV &&
+    !counterNeedsCharge(slot);
+
   // First, keep a powerbank that is charging AND still needs to be
-  for (const slot of boardSlots) {
+  for (const slot of docked) {
     if (
-      slot.isPowerbankPresent &&
-      slot.powerBankInfo &&
       slot.powerBankInfo.status === PB_STATUS_CHARGING &&
-      stillNeedsCharge(slot)
+      counterNeedsCharge(slot)
     ) {
       chargingSlotIndex = slot.slotIndex;
       break;
     }
   }
 
-  // If no powerbank is charging, charge the emptiest PB_STATUS_PLUGGED_IN pack:
-  // lowest powerLevel, ties broken by the lowest raw currentCharge.
-  // Exclude powerbanks that are in PB_STATUS_IDLE (finished charging) - they should not be charged again
+  // Priority 2. The pool is every PLUGGED_IN pack, plus a CHARGING pack that
+  // priority 1 released on its counter while its voltage is still under
+  // FULL_REST_VOLTAGE_MV (it stays armed for as long as it is picked here).
   //
   // Ranked by the percentage, not the raw counter: currentCharge is
   // a coulomb-counter value relative to each pack's OWN anchors, so
   // comparing it across packs is meaningless. Ranking on it let a
   // healthy pack at 10647 mAh (a few %) beat packs frozen at 11674
   // reading 0% every scan, which then never got a turn.
+  //
+  // The pick is the same on every scan within one turn of the clock and
+  // moves on with it. A pack that answers its turn goes CHARGING and is kept
+  // by priority 1; one that does not (a frozen counter, cells that take no
+  // charge) is still PLUGGED_IN at the next turn, when another pack gets the
+  // charger. Picking the same pack on every scan let one such pack hold a
+  // board's charger for hours while the other five could have charged.
+  //   - first choice: the packs whose voltage says they need charge, or with
+  //     none of those the packs tied on the lowest level. Every turn when
+  //     there are no others, else the even turns; taken in rotation.
+  //   - the others, except those proven full: odd turns, in rotation, so a
+  //     first choice that never responds cannot keep them out.
   if (chargingSlotIndex === -1) {
-    let lowestChargeSlot: {
-      slotIndex: number;
-      powerLevel: number;
-      currentCharge: number;
-    } | null = null;
+    const pool = docked.filter(
+      (slot) =>
+        slot.powerBankInfo.status === PB_STATUS_PLUGGED_IN ||
+        (slot.powerBankInfo.status === PB_STATUS_CHARGING &&
+          voltageNeedsCharge(slot))
+    );
+    const open = pool.filter((slot) => !provenFull(slot));
+    const candidates = open.length > 0 ? open : pool;
 
-    for (const slot of boardSlots) {
-      if (
-        slot.isPowerbankPresent &&
-        slot.powerBankInfo &&
-        slot.powerBankInfo.status === PB_STATUS_PLUGGED_IN
-      ) {
-        const powerLevel = slot.powerLevel;
-        const currentCharge = slot.powerBankInfo.currentCharge || 0;
-        if (
-          lowestChargeSlot === null ||
-          powerLevel < lowestChargeSlot.powerLevel ||
-          (powerLevel === lowestChargeSlot.powerLevel &&
-            currentCharge < lowestChargeSlot.currentCharge)
-        ) {
-          lowestChargeSlot = {
-            slotIndex: slot.slotIndex,
-            powerLevel,
-            currentCharge,
-          };
-        }
-      }
+    let first = candidates.filter(voltageNeedsCharge);
+    if (first.length === 0) {
+      const lowest = Math.min(...candidates.map((slot) => slot.powerLevel));
+      first = candidates.filter((slot) => slot.powerLevel === lowest);
     }
+    const others = candidates.filter((slot) => !first.includes(slot));
 
-    if (lowestChargeSlot !== null) {
-      chargingSlotIndex = lowestChargeSlot.slotIndex;
+    if (others.length === 0) {
+      if (first.length > 0) {
+        chargingSlotIndex = first[turn % first.length].slotIndex;
+      }
+    } else {
+      const group = turn % 2 === 1 ? others : first;
+      chargingSlotIndex = group[Math.floor(turn / 2) % group.length].slotIndex;
     }
   }
 
@@ -146,18 +173,13 @@ export function selectChargingSlot(
   // several such packs take turns by the clock so one that never recovers
   // cannot keep the others waiting.
   if (chargingSlotIndex === -1) {
-    const underVoltage = boardSlots.filter(
+    const underVoltage = docked.filter(
       (slot) =>
-        slot.isPowerbankPresent &&
-        slot.powerBankInfo &&
         slot.powerBankInfo.status !== PB_STATUS_CHARGING &&
         slot.powerBankInfo.status !== PB_STATUS_PLUGGED_IN &&
         isUnderVoltage(slot.powerBankInfo.status, slot.packVoltageMv)
     );
     if (underVoltage.length > 0) {
-      const turn = Math.floor(
-        (options.nowMs ?? Date.now()) / VOLTAGE_RECOVERY_TURN_MS
-      );
       chargingSlotIndex = underVoltage[turn % underVoltage.length].slotIndex;
     }
   }
