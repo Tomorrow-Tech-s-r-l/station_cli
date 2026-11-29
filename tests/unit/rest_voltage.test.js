@@ -12,6 +12,9 @@ const {
   nextRestRecord,
   loadRestStore,
   saveRestStore,
+  restKey,
+  restStoreLocations,
+  restStorePaths,
 } = require("../../dist/S1TTXX/utils/rest_voltage");
 const { selectChargingSlot } = require("../../dist/S1TTXX/utils/charge_schedule");
 const {
@@ -29,7 +32,8 @@ const SCAN_MS = 2 * 60 * 1000;
  * One `slots` scan of a board holding a single pack, as cli.ts does it:
  * returns what is published and whether the pack is left armed.
  */
-function scan(store, serial, read, nowMs) {
+function scan(store, serial, read, nowMs, slotIndex = 0) {
+  const key = restKey(slotIndex, serial);
   const info = {
     serial,
     status: read.status,
@@ -37,7 +41,7 @@ function scan(store, serial, read, nowMs) {
     totalCharge: read.total,
     cutoffCharge: 10625,
   };
-  const resting = restingVoltage(read.mv, read.status, store[serial], nowMs);
+  const resting = restingVoltage(read.mv, read.status, store[key], nowMs);
   const counterLevel = calculatePowerLevel(read.current, read.total, 10625);
   const armed =
     selectChargingSlot(
@@ -54,7 +58,7 @@ function scan(store, serial, read, nowMs) {
       ],
       { chargingEnabled: true, nowMs }
     ) === 0;
-  store[serial] = nextRestRecord(resting, store[serial], armed, nowMs);
+  store[key] = nextRestRecord(resting, store[key], armed, nowMs);
   return {
     level: reportedPowerLevel(counterLevel, info, resting.mv),
     mv: resting.mv,
@@ -166,4 +170,95 @@ test("the store survives a round trip and a bad file reads as empty", () => {
   fs.writeFileSync(file, '{"PB0001": {"armed": "yes"}, "PB0002": null}');
   assert.deepEqual(loadRestStore(file), {});
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("packs sharing a serial keep separate records", () => {
+  // Uninitialised packs all report the same unreadable serial.
+  const serial = "\uFFFD".repeat(10);
+  const store = {};
+  const armedRead = { status: IDLE, mv: 16800, current: 14125, total: 14125 };
+  const low = { status: IDLE, mv: 11200, current: 14125, total: 14125 };
+  const full = { status: IDLE, mv: 16600, current: 14125, total: 14125 };
+  // Slot 1 is low and gets armed; slot 6 is full and is not.
+  assert.equal(scan(store, serial, low, 0, 1).armed, true);
+  assert.equal(scan(store, serial, full, 0, 6).armed, false);
+  assert.equal(Object.keys(store).length, 2);
+  // Next scan: slot 1 reads the rail and is judged on its stored 11.2 V;
+  // slot 6 is read live and stays full.
+  assert.equal(scan(store, serial, armedRead, SCAN_MS, 1).mv, 11200);
+  const six = scan(store, serial, { ...full, mv: 16580 }, SCAN_MS, 6);
+  assert.deepEqual(six, { level: 100, mv: 16580, armed: false });
+});
+
+test("a different pack in the same slot does not inherit the record", () => {
+  assert.notEqual(restKey(3, "PB0001"), restKey(3, "PB0002"));
+  assert.notEqual(restKey(3, "PB0001"), restKey(4, "PB0001"));
+});
+
+test("state locations: XDG, then the kiosk's directory, then home", () => {
+  const home = "/home/kiosk";
+  assert.deepEqual(
+    restStoreLocations({}, home, "/var/lib/k").map((l) => [l.dir, l.createParents]),
+    [
+      ["/var/lib/k/station-cli", false],
+      ["/home/kiosk/.local/share/.station-cli", true],
+      ["/home/kiosk/.local/state/station-cli", true],
+    ]
+  );
+  assert.equal(
+    restStoreLocations({ XDG_STATE_HOME: "/x" }, home, "/var/lib/k")[0].dir,
+    "/x/station-cli"
+  );
+  assert.deepEqual(restStorePaths({ STATION_CLI_CHARGE_STATE_FILE: "/tmp/s.json" }, home), [
+    { file: "/tmp/s.json", createParents: true },
+  ]);
+});
+
+/** A home whose ~/.local cannot hold directories, as on a station. */
+function stationLikeHome() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rest-home-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  // A file where the directory should be: mkdir fails even for root.
+  fs.writeFileSync(path.join(home, ".local"), "");
+  return { root, home };
+}
+
+function captureStderr(fn) {
+  const original = console.error;
+  const lines = [];
+  console.error = (...args) => lines.push(args.join(" "));
+  try {
+    return { result: fn(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+
+test("the default directory failing falls through to the kiosk's directory", () => {
+  const { root, home } = stationLikeHome();
+  const kiosk = path.join(root, "var-lib-kiosk");
+  fs.mkdirSync(kiosk);
+  const candidates = restStorePaths({}, home, kiosk);
+  const store = { [restKey(1, "PB0001")]: { armed: true, restMv: 11200, restAtMs: 5 } };
+  const { result, lines } = captureStderr(() => saveRestStore(store, candidates));
+  assert.equal(result, path.join(kiosk, "station-cli", "charge_scan.json"));
+  assert.deepEqual(lines, []);
+  assert.deepEqual(loadRestStore(candidates), store);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("the kiosk's directory is not created when it does not exist", () => {
+  const { root, home } = stationLikeHome();
+  const kiosk = path.join(root, "missing");
+  const { result, lines } = captureStderr(() =>
+    saveRestStore({}, restStorePaths({}, home, kiosk))
+  );
+  assert.equal(result, null);
+  assert.equal(fs.existsSync(kiosk), false);
+  // A failed write is reported, not swallowed.
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /could not write the charge scan state/);
+  assert.match(lines[0], /STATION_CLI_CHARGE_STATE_FILE/);
+  fs.rmSync(root, { recursive: true, force: true });
 });
