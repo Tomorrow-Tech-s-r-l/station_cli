@@ -93,6 +93,21 @@ export function nextRestRecord(
 }
 
 /**
+ * How long the pack has been armed without a break, in ms: from the switch-on
+ * the record holds to now. Undefined when the last scan did not leave it
+ * armed or the switch-on time is not known.
+ */
+export function armedForMs(
+  record: RestRecord | undefined,
+  nowMs: number
+): number | undefined {
+  if (!record?.armed) return undefined;
+  const armedAt = record.armedAtMs ?? 0;
+  if (armedAt <= 0) return undefined;
+  return nowMs - armedAt;
+}
+
+/**
  * True when switching this pack's charger on now would be a second switch-on
  * within one VOLTAGE_RECOVERY_TURN_MS. A pack the last scan left armed is
  * not blocked: keeping it armed switches nothing on.

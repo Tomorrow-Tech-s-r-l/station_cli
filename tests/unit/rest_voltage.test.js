@@ -16,6 +16,7 @@ const {
   restStoreLocations,
   restStorePaths,
   rearmBlocked,
+  armedForMs,
 } = require("../../dist/S1TTXX/utils/rest_voltage");
 const { selectChargingSlot } = require("../../dist/S1TTXX/utils/charge_schedule");
 const {
@@ -56,6 +57,7 @@ function scan(store, serial, read, nowMs, slotIndex = 0) {
           needsCharging: counterLevel < 100,
           holdOff: resting.holdOff,
           rearmBlocked: rearmBlocked(store[key], nowMs),
+          armedForMs: armedForMs(store[key], nowMs),
         },
       ],
       { chargingEnabled: true, nowMs }
@@ -321,4 +323,127 @@ test("rearmBlocked: only a switch-on within the last turn blocks", () => {
   assert.equal(rearmBlocked({ armed: true, restMv: 0, restAtMs: 0, armedAtMs: 1000 }, 2000), false);
   // A clock that went backwards does not block.
   assert.equal(rearmBlocked({ armed: false, restMv: 0, restAtMs: 0, armedAtMs: 5000 }, 1000), false);
+});
+
+/** A real clock time at the start of an even 20-minute turn. */
+function alignedStart() {
+  const T = 2 * VOLTAGE_RECOVERY_TURN_MS;
+  return Math.floor(Date.UTC(2026, 10, 29, 21, 46) / T) * T + 1;
+}
+
+/**
+ * One board with several packs, scanned like cli.ts does it. `reads[slot]`
+ * gives each pack's reading for this scan; returns the armed slot (or -1).
+ */
+function scanBoard(store, packs, nowMs) {
+  const candidates = packs.map(({ slot, serial, read }) => {
+    const key = restKey(slot, serial);
+    const resting = restingVoltage(read.mv, read.status, store[key], nowMs);
+    const counterLevel = calculatePowerLevel(read.current, read.total, 10625);
+    return {
+      key,
+      resting,
+      candidate: {
+        slotIndex: slot,
+        isPowerbankPresent: true,
+        powerBankInfo: {
+          serial,
+          status: read.status,
+          currentCharge: read.current,
+          totalCharge: read.total,
+          cutoffCharge: 10625,
+        },
+        powerLevel: counterLevel,
+        packVoltageMv: resting.mv,
+        needsCharging: counterLevel < 100,
+        holdOff: resting.holdOff,
+        rearmBlocked: rearmBlocked(store[key], nowMs),
+        armedForMs: armedForMs(store[key], nowMs),
+      },
+    };
+  });
+  const armedSlot = selectChargingSlot(
+    candidates.map((c) => c.candidate),
+    { chargingEnabled: true, nowMs }
+  );
+  for (const c of candidates) {
+    store[c.key] = nextRestRecord(c.resting, store[c.key], c.candidate.slotIndex === armedSlot, nowMs);
+  }
+  return armedSlot;
+}
+
+test("an old pack that takes charge keeps the charger until it stops charging", () => {
+  // Field, 0.5.8: slot 13 armed, CHARGING on the next scan with its counter
+  // above its own (wrong) full mark, then released after one scan to an
+  // unproven dead pack (slot 17) that takes nothing.
+  const SCAN = 150_000;
+  const T0 = alignedStart(); // on a turn where the first listed pack is chosen
+  const FULL = 13593;
+  const store = {};
+  const dead = { status: PLUGGED_IN, mv: 0, current: 11675, total: 11675 };
+  let counter = 13678;
+  const armed = [];
+  // ~2 h of charge at ~1 A, then the pack's own charger reports full.
+  for (let i = 0; i < 50; i++) {
+    const wasArmed = armed[i - 1] === 13;
+    const charging = wasArmed && i < 48;
+    if (charging) counter += 40;
+    // Measured on old pack firmware: an armed pack its charger reports full
+    // reads IDLE.
+    const status = charging ? CHARGING : wasArmed ? IDLE : PLUGGED_IN;
+    const pack13 = { status, mv: 0, current: counter, total: FULL };
+    armed.push(
+      scanBoard(store, [
+        { slot: 13, serial: "PB0013", read: pack13 },
+        { slot: 17, serial: "PB0017", read: dead },
+      ], T0 + i * SCAN)
+    );
+  }
+  // Armed at scan 0 and kept for every scan it reported CHARGING.
+  for (let i = 0; i <= 47; i++) assert.equal(armed[i], 13, `scan ${i}`);
+  // Charger reports full at scan 48: the pack is released.
+  assert.notEqual(armed[48], 13);
+});
+
+test("a pack stuck at CHARGING is released after the hold cap", () => {
+  const { CHARGE_HOLD_MAX_MS } = require("../../dist/utils/constants");
+  const SCAN = 150_000;
+  const T0 = alignedStart(); // on a turn where the first listed pack is chosen
+  const store = {};
+  const stuck = { status: CHARGING, mv: 0, current: 14125, total: 14125 };
+  const other = { status: PLUGGED_IN, mv: 0, current: 14125, total: 14125 };
+  // Switched on at T0 from PLUGGED_IN.
+  assert.equal(
+    scanBoard(store, [
+      { slot: 2, serial: "PB0002", read: { ...stuck, status: PLUGGED_IN } },
+      { slot: 5, serial: "PB0005", read: other },
+    ], T0),
+    2
+  );
+  const scans = Math.ceil(CHARGE_HOLD_MAX_MS / SCAN);
+  let released = -1;
+  for (let i = 1; i <= scans + 2; i++) {
+    const a = scanBoard(store, [
+      { slot: 2, serial: "PB0002", read: stuck },
+      { slot: 5, serial: "PB0005", read: other },
+    ], T0 + i * SCAN);
+    if (a !== 2) { released = i; break; }
+  }
+  assert.ok(released >= scans && released <= scans + 1, `released at scan ${released} of ${scans}`);
+});
+
+test("a charging pack that reports a voltage is not released at 16.0 V while charging", () => {
+  // Field: slot 18 charged from 15.73 V to 16.15 V; a reading taken while
+  // charging includes the charger's voltage.
+  const SCAN = 150_000;
+  const T0 = alignedStart(); // on a turn where the first listed pack is chosen
+  const store = {};
+  const reads = [15730, 15900, 16050, 16150, 16300, 16450];
+  const armed = reads.map((mv, i) =>
+    scanBoard(store, [
+      { slot: 18, serial: "PB0018", read: { status: i === 0 ? PLUGGED_IN : CHARGING, mv, current: 14125, total: 14125 } },
+      { slot: 19, serial: "PB0019", read: { status: PLUGGED_IN, mv: 0, current: 14125, total: 14125 } },
+    ], T0 + i * SCAN)
+  );
+  assert.deepEqual(armed, [18, 18, 18, 18, 18, 18]);
 });
