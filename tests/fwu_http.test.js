@@ -468,6 +468,7 @@ test("a legacy release never tested with this CLI is gated by its metadata.json 
       tag_name: tag,
       assets: [
         { name: `S1TTXX-firmware-${tag.slice(1)}.bin`, url: `${s.origin}/bin/${i}`, size: 100 },
+        { name: `S1TTXX-firmware-${tag.slice(1)}.bin.sig`, url: `${s.origin}/sig/${i}`, size: 64 },
         { name: "metadata.json", url: `${s.origin}/meta/${tag}` },
       ],
     }));

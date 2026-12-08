@@ -63,10 +63,24 @@ const withLog = (o) => ({ ...o, log: new JsonlLog(o.logFile, { cat: "firmware", 
 
 // --- keys ------------------------------------------------------------------
 
-test("the key file shipped in the repository is the placeholder, and gives no key", () => {
+/** A key file holding only the placeholder marker: never a key (guard). */
+function placeholderKeyFile() {
+  const file = path.join(tmp("fwu-sig-ph-"), "release-signing.pub");
+  fs.writeFileSync(file, `# ${PLACEHOLDER_MARKER} - DO NOT SHIP\n`);
+  return file;
+}
+
+test("the key file shipped in the repository is a real Ed25519 key (fingerprint: tests/unit/release_signing_key.test.js)", () => {
   const text = fs.readFileSync(embeddedKeyFile(), "utf8");
-  assert.ok(text.includes(PLACEHOLDER_MARKER));
+  assert.ok(!text.includes(PLACEHOLDER_MARKER));
   const t = loadTrustedKeys(null);
+  assert.equal(t.keys.length, 1);
+  assert.deepEqual(t.problems, []);
+});
+
+test("a placeholder key file gives no key", () => {
+  const ph = placeholderKeyFile();
+  const t = loadTrustedKeys(ph, ph);
   assert.equal(t.keys.length, 0, "a placeholder is never a key");
   assert.match(t.problems.join(";"), /placeholder/);
 });
@@ -110,8 +124,9 @@ test("assertSigned with no usable key refuses (fail closed)", () => {
   const file = path.join(dir, "img.bin");
   fs.writeFileSync(file, IMAGE);
   a.signFile(file);
+  const ph = placeholderKeyFile();
   assert.throws(
-    () => assertSigned(IMAGE, `${file}.sig`, loadTrustedKeys(null), "img"),
+    () => assertSigned(IMAGE, `${file}.sig`, loadTrustedKeys(ph, ph), "img"),
     (e) => e instanceof SignatureError && /no release-signing public key/.test(e.message)
   );
 });
@@ -152,15 +167,29 @@ for (const [name, setup, why] of [
     },
     /does not verify/,
   ],
-  ["a missing .sig", (signer) => ({ ...dirRelease(null), key: signer.pubFile }), /publishes no .*\.sig/],
+  [
+    // Selection never offers an unsigned release; ensureImage still refuses
+    // a candidate that reaches it without one.
+    "a missing .sig",
+    (signer) => ({ ...dirRelease(signer), key: signer.pubFile, unsign: true }),
+    /publishes no .*\.sig/,
+  ],
   ["a signature by another key", (signer) => ({ ...dirRelease(testSigner()), key: signer.pubFile }), /does not verify/],
-  ["the placeholder key", (signer) => ({ ...dirRelease(signer), key: null }), /no release-signing public key/],
+  [
+    "the placeholder key",
+    (signer) => {
+      const ph = placeholderKeyFile();
+      return { ...dirRelease(signer), key: ph, trustedKeys: loadTrustedKeys(ph, ph) };
+    },
+    /no release-signing public key/,
+  ],
 ]) {
   test(`ensureImage refuses ${name}, logs it, and leaves nothing in the cache`, async () => {
     const signer = testSigner();
-    const { root, key } = setup(signer);
-    const o = withLog(catalogOpts(root, { releaseSigningKey: key }));
-    const c = await resolveCandidate("interface", o);
+    const { root, key, unsign, trustedKeys } = setup(signer);
+    const o = withLog(catalogOpts(root, { releaseSigningKey: key, ...(trustedKeys ? { trustedKeys } : {}) }));
+    let c = await resolveCandidate("interface", o);
+    if (unsign) c = { ...c, signatureUrl: null };
     await assert.rejects(() => ensureImage(c, o), (e) => e instanceof SignatureError && why.test(e.message));
     assert.deepEqual(fs.readdirSync(o.cacheDir), [], "no image and no signature left to flash later");
     const log = fs.readFileSync(o.logFile, "utf8");
@@ -289,9 +318,9 @@ test("engine: a signed image is flashed through the real catalog", async () => {
   assert.equal(r.verifiedVersion, "3.1.0");
 });
 
-test("engine: an unsigned image is refused as SIGNATURE, the board untouched and NOT quarantined", async () => {
+test("engine: a candidate whose signature fails is refused as SIGNATURE, the board untouched and NOT quarantined", async () => {
   const signer = testSigner();
-  const { root } = dirRelease(null);
+  const { root } = dirRelease(testSigner()); // signed, but not by the trusted key
   const station = new FakeStation({ boards: { 0: { version: "3.0.3", slots: [] } } });
   const opts = engineOptions(root, { releaseSigningKey: signer.pubFile });
   const report = await runEngine(station, "S1TT30", opts);
@@ -303,3 +332,65 @@ test("engine: an unsigned image is refused as SIGNATURE, the board untouched and
   assert.deepEqual(loadState(opts.stateFile).quarantine, {}, "a later signed release or key is not held back");
   assert.match(fs.readFileSync(opts.logFile, "utf8"), /signature verification failed/);
 });
+
+// --- selection: skip unsigned, never downgrade (contract I6) ---------------
+
+/** A `dir` source with several interface releases; `signed` lists the tags given a valid .sig. */
+function dirReleases(signer, versions, signed) {
+  const root = tmp("fwu-sig-multi-");
+  for (const v of versions) {
+    const file = path.join(root, `v${v}`, `S1TTXX-firmware-${v}.bin`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, IMAGE);
+    if (signed.includes(v)) signer.signFile(file);
+  }
+  return root;
+}
+
+const planItem = (report) => report.plan.items.find((i) => i.label === "interface board 0");
+
+test("engine: nothing signed at all — nothing flashed, the run SUCCEEDS, and one clear line says why", async () => {
+  const signer = testSigner();
+  const root = dirReleases(signer, ["3.1.0", "3.0.9"], []);
+  const station = new FakeStation({ boards: { 0: { version: "3.0.3", slots: [] } } });
+  const opts = engineOptions(root, { releaseSigningKey: signer.pubFile });
+  const report = await runEngine(station, "S1TT30", opts);
+  assert.equal(report.success, true, "an unsigned release never fails the run");
+  assert.equal(report.results.length, 0);
+  assert.equal(planItem(report).skipReason, "NO_RELEASE");
+  assert.equal(station.fwuFramesTo(0), 0, "the board keeps the build it runs");
+  assert.ok(
+    report.warnings.some((w) =>
+      /No eligible S1TTXX release .* is signed \(newest unsigned: v3\.1\.0\) — keeping the firmware the devices run now/.test(w)
+    ),
+    report.warnings.join("\n")
+  );
+  assert.deepEqual(loadState(opts.stateFile).quarantine, {});
+});
+
+test("engine: the newest release is unsigned — the newest SIGNED one newer than the board is flashed", async () => {
+  const signer = testSigner();
+  const root = dirReleases(signer, ["3.1.0", "3.0.9", "3.0.5"], ["3.0.9", "3.0.5"]);
+  const station = new FakeStation({ boards: { 0: { version: "3.0.3", slots: [] } } });
+  const report = await runEngine(station, "S1TT30", engineOptions(root, { releaseSigningKey: signer.pubFile }));
+  const r = report.results.find((x) => x.label === "interface board 0");
+  assert.equal(report.success, true, JSON.stringify(r && r.error));
+  assert.equal(r.verifiedVersion, "3.0.9");
+  assert.ok(report.warnings.some((w) => /Release v3\.1\.0 .* has no .*\.sig/.test(w)), report.warnings.join("\n"));
+});
+
+for (const force of [false, true]) {
+  test(`engine: the only signed release is OLDER than the board — kept, never downgraded${force ? " (even with --force)" : ""}`, async () => {
+    const signer = testSigner();
+    const root = dirReleases(signer, ["3.1.0", "3.0.1"], ["3.0.1"]);
+    const station = new FakeStation({ boards: { 0: { version: "3.0.3", slots: [] } } });
+    const opts = engineOptions(root, { releaseSigningKey: signer.pubFile });
+    if (force) opts.gates = { ...opts.gates, force: true };
+    const report = await runEngine(station, "S1TT30", opts);
+    assert.equal(report.success, true);
+    assert.equal(report.results.length, 0);
+    assert.equal(planItem(report).skipReason, "NEWER_THAN_RELEASE");
+    assert.match(planItem(report).detail, /installed 3\.0\.3 is newer than v3\.0\.1/);
+    assert.equal(station.fwuFramesTo(0), 0, "no FWU frame was sent");
+  });
+}

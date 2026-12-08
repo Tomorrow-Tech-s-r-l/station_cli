@@ -37,8 +37,10 @@ Implementation category: IC.SUM-2.AuthIntVal.Sign (digital signatures only).
   (`/usr/local/share/amperry-kiosk-local/keys/release-signing.pub`, root,
   0644) is added through `firmware.releaseSigningKey`. Every valid Ed25519
   key in either file is trusted, which lets a rotation ship the new key
-  before it signs anything. A file with the `AMPERRY-PLACEHOLDER-KEY` marker
-  counts as no key.
+  before it signs anything. The pinned key is the real fleet key, DER
+  SHA-256 `35fb5982bd54b2f300179fceb2d2840cf2e1922dcb16b4ce371c4416ce425ab5`
+  (`tests/unit/release_signing_key.test.js`). A file with the
+  `AMPERRY-PLACEHOLDER-KEY` marker still counts as no key (guard).
 - **Fail closed.** No usable key, a missing, short, modified or wrong-key
   signature, or a signature that cannot be downloaded: the image is refused
   and the refusal is logged.
@@ -57,44 +59,39 @@ Run with `npm test`. Keys are throwaway pairs generated at test time
 | Assessment item | Test |
 |---|---|
 | Best-practice cryptography (CRY-1) | `tests/fwu_signature.test.js` "only Ed25519 PEM public keys are accepted"; `tests/unit/release_signing_script.test.js` (the CI signer writes raw 64-byte Ed25519 signatures the pinned key verifies) |
-| An unsigned update is not installed | `fwu_signature.test.js` "ensureImage refuses a missing .sig"; "engine: an unsigned image is refused as SIGNATURE, the board untouched"; `fwu_http.test.js` "a release that publishes no .sig is refused without downloading the image"; `fwu_cli.test.js` manual commands |
+| An unsigned update is not installed | `fwu_signature.test.js` "ensureImage refuses a missing .sig"; "engine: nothing signed at all — nothing flashed, the run SUCCEEDS"; `compat_catalog.test.js` "with no signed eligible release nothing is offered"; `fwu_http.test.js` "a release that publishes no .sig is refused without downloading the image"; `fwu_cli.test.js` manual commands |
 | A modified signature is not installed | `fwu_signature.test.js` "ensureImage refuses a modified signature" |
 | A modified update with a valid signature for the original is not installed | `fwu_signature.test.js` "ensureImage refuses a tampered image"; "a cached image whose cached signature no longer verifies …"; "the flash session refuses before any frame reaches the device …" |
 | A signature from an unauthorized entity is not installed | `fwu_signature.test.js` "ensureImage refuses a signature by another key"; `fwu_cli.test.js` "signed by another key" |
 | No trust anchor means nothing installs | `fwu_signature.test.js` "ensureImage refuses the placeholder key", "assertSigned with no usable key refuses" |
+| The pinned trust anchor is the real key | `tests/unit/release_signing_key.test.js` (DER SHA-256 `35fb5982…`, embedded copy, `check-pinned`) |
 
 ## Key custody and access control (E.Info.SUM-2.SUM.Sign)
 
 IC.SUM-2.AuthIntVal.Sign relies on signatures "by authorized entities". The
 authorized entity is whoever can make the release job use
-`RELEASE_SIGNING_KEY`. Today that is:
+`RELEASE_SIGNING_KEY`. Decided model:
 
-- the secret is a plain repository (or organisation) secret, present in
-  station_cli and in both firmware repositories;
-- the `release` job has no `environment:` protection and runs on the
-  persistent self-hosted runner `[self-hosted, Linux, X64]`, which also runs
-  `fwu-e2e` (emulator and Dart code);
-- the same key signs development pre-releases built from every push to
-  `development`.
+- the secret is a plain **repository** secret named `RELEASE_SIGNING_KEY` in
+  each publishing repository (station_cli, S1TTXX-firmware, P1TT2C-firmware,
+  amperry-kiosk-local, amperry_kiosk_app_installer_cli); no GitHub
+  Environment is required by the workflows;
+- the `release` job reads it only in the "Sign release assets" step, through
+  the environment, and fails clearly (naming the secret, never its value)
+  when it is missing;
+- it runs on the persistent self-hosted runner `[self-hosted, Linux, X64]`
+  and signs development pre-releases as well as production releases.
 
-So anyone who can push a workflow change to `main` or `development`, or a
-process left behind on that runner, can obtain signatures that every station
-accepts. GitHub's masking does not prevent exfiltration. **This is not yet
-an acceptable access-control statement for the assessment.** Required before
-the real key is provisioned (owner action, not code in this branch):
-
-1. Move `RELEASE_SIGNING_KEY` into a GitHub Environment (e.g.
-   `release-signing`) with required reviewers and a deployment-branch rule
-   (`main`, plus `development` only if dev releases stay signed with it).
-   Delete the repository/organisation-level copy.
-2. Reference that environment from a dedicated signing job that receives
-   only the built artifacts and runs on an ephemeral GitHub-hosted runner,
-   not on the persistent self-hosted one.
-3. Use a separate key for development pre-releases (stations on the stable
-   channel would then not trust dev signatures), or keep production signing
-   offline/HSM. Apply the same to both firmware repositories.
-4. Record who the required reviewers are and how the private key is backed
-   up and rotated; that record is the evidence for this section.
+Residual risk, recorded for the assessor: anyone who can push a workflow
+change to `main` or `development`, or a process left behind on that runner,
+can obtain signatures every station accepts; GitHub's masking does not
+prevent exfiltration. Compensating controls are branch protection with
+required review on both branches and the workflow lint
+(`scripts/check-workflows.js`: no fork-controllable triggers on self-hosted
+runners). Possible later hardening (not required by the decided model): a
+GitHub Environment with reviewers, a dedicated ephemeral signing job, and a
+separate development key. Record who holds the private key, how it is backed
+up and how it is rotated.
 
 ## Known limits
 
@@ -152,31 +149,39 @@ a dev build of station-cli.
 
 ## Availability under fail-closed (rollout behaviour)
 
-- **Unsigned release published by mistake.** The newest eligible release
-  without a `.sig` is passed over, with a warning naming it, and the newest
-  SIGNED eligible release is offered instead, so one publishing mistake does
-  not stop board updates for a device class. Only when no eligible release
-  is signed is the newest unsigned one returned, so it is refused as
-  `SIGNATURE` and support sees it rather than reading "up to date"
-  (`tests/unit/compat_catalog.test.js`).
+- **Unsigned release published by mistake.** A release without a `.sig`
+  is skipped, with a warning naming it, and the newest SIGNED eligible
+  release is offered instead, so one publishing mistake does not stop board
+  updates for a device class. When no eligible release is signed nothing is
+  offered: devices keep the firmware they run, the run exits 0, and one line
+  says so (`No eligible … is signed (newest unsigned: <tag>) — keeping the
+  firmware the devices run now`). An older signed release is never flashed
+  over a newer installed build (`NEWER_THAN_RELEASE`; `--force` does not
+  downgrade, only `--allow-downgrade`). Tests:
+  `tests/unit/compat_catalog.test.js`, `tests/fwu_signature.test.js`
+  "engine: …", `tests/fwu_catalog.test.js` "dir: a release without its .sig
+  is skipped …".
+- **Invalid signature.** A `.sig` that is present but does not verify is a
+  tampering or key problem, not a rollout gap: it is refused as `SIGNATURE`,
+  logged, the device untouched and not quarantined, and the run reports
+  failure so support sees it.
 - **Metered LTE.** The 64-byte signature is fetched before the image. A
   release with no `.sig`, or whose `.sig` cannot be fetched, is refused
   before the image is downloaded; a `SIGNATURE` failure is not quarantined,
   so without this every run would pull the full image again
   (`tests/fwu_http.test.js`).
 
-## Merge prerequisites (blocking)
+## Merge prerequisites
 
-The release job refuses to publish while `keys/release-signing.pub` is the
-placeholder or `RELEASE_SIGNING_KEY` is missing. Merging this branch into
-`development` or `main` before the key exists would therefore block every
-station-cli release, including hotfixes. Do not merge until:
+The real public key is pinned (`keys/release-signing.pub`, fingerprint
+above). The release job refuses to publish while `RELEASE_SIGNING_KEY` is
+missing from this repository, so before merging into `development` or
+`main`:
 
-1. the owner has generated the key pair (installer repository,
-   `scripts/release-signing/generate-keypair.sh`);
-2. the real public key is committed here and in the installer (and the
-   kiosk's compiled-in copy);
-3. the secret is set as described in "Key custody and access control", in
-   station_cli and both firmware repositories;
-4. the firmware releases that compatibility.json allows carry `.sig` assets
-   (installer `scripts/release-signing/sign-existing-releases.sh`).
+1. set the repository secret `RELEASE_SIGNING_KEY` on station_cli (and on
+   S1TTXX-firmware and P1TT2C-firmware) — otherwise every station-cli release,
+   hotfixes included, stops at "Sign release assets";
+2. back-fill `.sig` assets on the firmware releases compatibility.json
+   allows (installer `scripts/release-signing/sign-existing-releases.sh`).
+   Without them a verifying station-cli breaks nothing — devices keep their
+   firmware and the run succeeds — but no firmware update happens.

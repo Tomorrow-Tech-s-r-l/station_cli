@@ -190,6 +190,12 @@ test("--allow-downgrade turns a rollback into a planned update", () => {
   assert.equal(itemFor(result, "interface board 0").update, true);
 });
 
+test("--force never downgrades: only --allow-downgrade rolls back", () => {
+  const result = plan([iface(0, "2.0.0")], [], { interface: candidate("interface", "1.1.0") }, { force: true });
+  assert.equal(reasonFor(result, "interface board 0"), "NEWER_THAN_RELEASE");
+  assert.equal(itemFor(result, "interface board 0").update, false);
+});
+
 test("--force re-flashes a device that is already up to date", () => {
   const result = plan(
     [iface(0, "1.1.0")],

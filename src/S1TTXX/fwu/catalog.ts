@@ -311,9 +311,9 @@ export async function selectGithubCandidate(
     }
   };
 
-  // The newest eligible release without a signature, returned only when no
-  // eligible release is signed (see below).
-  let newestUnsigned: { candidate: ReleaseCandidate; notes: string[] } | null = null;
+  // The newest eligible release passed over for having no signature, named
+  // in the "nothing signed" line below.
+  let newestUnsigned: string | null = null;
   for (const entry of eligible) {
     const tag = entry.classified.tag;
     const asset = (entry.release.assets ?? []).find((a) => !!a.name && rules.accepts(a.name));
@@ -352,12 +352,13 @@ export async function selectGithubCandidate(
       minCliVersion = cliFloor ? [cliFloor.major, cliFloor.minor, cliFloor.patch] : null;
     }
     // The detached signature published with the image. A release without
-    // one is never installable, so it does not hold the device class back:
-    // the newest SIGNED eligible release is offered instead, and the unsigned
-    // one is named in a warning. Only when no eligible release is signed is
-    // the newest unsigned one returned, so ensureImage refuses it as
-    // SIGNATURE (before downloading it) and the gap is visible to support
-    // instead of reading as "up to date".
+    // one is never installable, so it is SKIPPED like any other ineligible
+    // release (update-compatibility contract I6): the newest SIGNED eligible
+    // release is offered instead, and the unsigned one is named in a warning.
+    // When no eligible release is signed nothing is offered: every device
+    // keeps the firmware it runs (NO_RELEASE) and the run succeeds. An older
+    // signed release is never flashed over a newer installed build — the
+    // planner skips that device as NEWER_THAN_RELEASE.
     const sigAsset = (entry.release.assets ?? []).find((a) => a.name === `${asset.name}${SIGNATURE_SUFFIX}`);
     const signatureUrl = sigAsset?.url ?? sigAsset?.browser_download_url ?? null;
     const v = entry.classified.version;
@@ -385,7 +386,7 @@ export async function selectGithubCandidate(
         `Release ${tag} of ${repo} publishes no ${asset.name}${SIGNATURE_SUFFIX} — not installable ` +
           `(SUM-2: unsigned firmware is never flashed); looking for an older signed release.`
       );
-      if (!newestUnsigned) newestUnsigned = { candidate, notes: verdict.notes };
+      if (!newestUnsigned) newestUnsigned = tag;
       continue;
     }
     flushSkipped();
@@ -394,15 +395,19 @@ export async function selectGithubCandidate(
   }
 
   flushSkipped();
-  if (newestUnsigned) {
-    opts.warnings.push(
-      `No eligible ${component} release of ${repo} is signed — offering ${newestUnsigned.candidate.tag}, ` +
-        `which will be refused as SIGNATURE until its ${SIGNATURE_SUFFIX} is published.`
-    );
-    for (const note of newestUnsigned.notes) opts.warnings.push(`compatibility: ${note}`);
-    return newestUnsigned.candidate;
-  }
+  if (newestUnsigned) opts.warnings.push(noSignedReleaseLine(component, repo, newestUnsigned));
   return null;
+}
+
+/**
+ * The one line a run logs when every eligible release lacks a signature:
+ * nothing is offered, so the devices keep what they run and the run succeeds.
+ */
+function noSignedReleaseLine(component: string, where: string, newestUnsigned: string): string {
+  return (
+    `No eligible ${component} release of ${where} is signed (newest unsigned: ${newestUnsigned}) — ` +
+    `keeping the firmware the devices run now; they update once a release publishes its ${SIGNATURE_SUFFIX}.`
+  );
 }
 
 /**
@@ -470,6 +475,11 @@ async function resolveLocalCandidate(
     .filter((r) => (opts.channel === "stable" ? !r.prerelease : true))
     .sort((a, b) => compareVersions(b.version, a.version));
 
+  // As for a GitHub source: a release without its .sig is skipped for the
+  // newest signed one, unless the dev-only override lets unsigned bench
+  // builds through (then the newest wins, as before signing, and is logged).
+  const allowUnsigned = unsignedAllowed(opts.env ?? process.env);
+  let newestUnsigned: string | null = null;
   for (const r of eligible) {
     const minCliVersion = await readLocalMinCliVersion(r.dir, r.tag, opts);
     if (minCliVersion && !isAtLeast(opts.cliVersion, minCliVersion)) {
@@ -486,6 +496,14 @@ async function resolveLocalCandidate(
       .stat(sigFile)
       .then((st) => st.isFile())
       .catch(() => false);
+    if (!hasSig && !allowUnsigned) {
+      opts.warnings.push(
+        `Release ${r.tag} in ${root} has no ${r.asset}${SIGNATURE_SUFFIX} — not installable ` +
+          `(SUM-2: unsigned firmware is never flashed); looking for an older signed release.`
+      );
+      if (!newestUnsigned) newestUnsigned = r.tag;
+      continue;
+    }
     return {
       kind,
       tag: r.tag,
@@ -499,6 +517,7 @@ async function resolveLocalCandidate(
       signatureUrl: hasSig ? `file://${sigFile}` : null,
     };
   }
+  if (newestUnsigned) opts.warnings.push(noSignedReleaseLine(COMPONENT_OF[kind], root, newestUnsigned));
   return null;
 }
 

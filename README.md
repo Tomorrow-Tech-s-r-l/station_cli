@@ -177,7 +177,7 @@ Every setting has a configuration key; the flags override it for one run.
 | `--min-battery <percent>` | State-of-charge floor for powerbanks. |
 | `--max-targets <n>` / `--max-duration <s>` | Bound one run. |
 | `--dry-run` | Plan and download, but never flash. |
-| `--force` | Re-flash even when already up to date; overrides quarantine. |
+| `--force` | Re-flash even when already up to date; overrides quarantine. Never downgrades (use `--allow-downgrade`). |
 | `--allow-downgrade` | Permit flashing an older release over a newer build. |
 | `--trace <id>` | Correlation id for this run's log records (default: generated). |
 | `--no-hints` | Keep stderr quiet. |
@@ -463,39 +463,42 @@ built, and the binaries it is itself shipped as are signed the same way.
   the 64 raw bytes `openssl pkeyutl -sign -rawin` writes. The same format and
   key are used by the installer (`amperry-verify`), the kiosk and the firmware
   repositories.
-- **Private key.** Only in the GitHub Actions secret `RELEASE_SIGNING_KEY`
-  (PEM). The release job signs the four executables and `metadata.json` with
+- **Private key.** Only in the GitHub Actions **repository secret**
+  `RELEASE_SIGNING_KEY` (PEM; no GitHub Environment is required). The release
+  job signs the four executables and `metadata.json` with
   `scripts/release-signing.js sign` and uploads the `.sig` files. It fails
-  before publishing when the secret is missing, when `keys/release-signing.pub`
-  is still the placeholder, or when the secret is not the private half of that
-  pinned key. The key is never printed or written to disk.
-- **Public key.** `keys/release-signing.pub`, packed into the executable
-  (`pkg.assets`). `firmware.releaseSigningKey` (or
+  before publishing, with a message naming the secret, when the secret is
+  missing, when `keys/release-signing.pub` is a placeholder, or when the
+  secret is not the private half of that pinned key. The key is never
+  printed or written to disk.
+- **Public key.** `keys/release-signing.pub` — the real fleet key, DER
+  SHA-256 `35fb5982bd54b2f300179fceb2d2840cf2e1922dcb16b4ce371c4416ce425ab5`
+  (asserted by `tests/unit/release_signing_key.test.js`) — packed into the
+  executable (`pkg.assets`). `firmware.releaseSigningKey` (or
   `STATION_CLI_RELEASE_SIGNING_KEY`) adds the installer's pinned copy,
   `/usr/local/share/amperry-kiosk-local/keys/release-signing.pub`; every
   valid Ed25519 key in either file is trusted, which lets a rotation ship the
   new key before signing with it. A file holding the
-  `AMPERRY-PLACEHOLDER-KEY` marker counts as no key.
-- **The repository holds a PLACEHOLDER.** The owner generates the real pair
-  (installer repository, `scripts/release-signing/generate-keypair.sh`),
-  replaces `keys/release-signing.pub` with the public PEM and sets the
-  secret. Until then the release job refuses to publish.
-- **Rollout order.** Key and secret in every repository → firmware releases
+  `AMPERRY-PLACEHOLDER-KEY` marker still counts as no key (guard).
+- **Selection (update-compatibility contract I6).** A firmware release
+  without its `<image>.sig` is skipped, with a warning naming it, for the
+  newest SIGNED eligible release. When none is signed nothing is offered:
+  every device keeps the firmware it runs (`NO_RELEASE`), the run exits 0,
+  and one line says `No eligible <component> release of <repo> is signed
+  (newest unsigned: <tag>) — keeping the firmware the devices run now`. An
+  older signed release is never flashed over a newer installed build
+  (`NEWER_THAN_RELEASE`; only `--allow-downgrade` rolls back, `--force` does
+  not). A `.sig` that is present but does not verify is refused as
+  `SIGNATURE` (run fails, device untouched, not quarantined): that is a
+  tampering or key problem, not a missing signature. The signature is fetched
+  before the image, so a refused release costs no image download (metered
+  LTE).
+- **Rollout order.** Secret set in each repository → firmware releases
   signed, and the releases compatibility.json still allows back-filled with
   `.sig` assets (installer `scripts/release-signing/sign-existing-releases.sh`)
-  → only then release a station-cli that verifies. A station-cli with a real
-  key meeting an unsigned firmware release refuses it (stage `SIGNATURE`): the
-  board keeps the firmware it runs, the device is not quarantined, and the
-  next run picks up the release once it is signed. The signature is fetched
-  before the image, so a release without one costs no image download (metered
-  LTE). A newest release without a `.sig` is passed over, with a warning, for
-  the newest signed eligible one; only when none is signed is the unsigned
-  one offered, and refused, so the gap stays visible.
-- **Do not merge before the key exists.** With the placeholder key every
-  station-cli release (hotfixes included) stops at "Sign release assets".
-  Generate the key, commit the public half here and in the installer, and set
-  the secret (in a protected GitHub Environment, see the evidence file)
-  first.
+  → then release a station-cli that verifies. Releasing it earlier breaks
+  nothing (devices keep their firmware), but no firmware update happens
+  until a signed release exists.
 - **Packaged-key self-check.** `station-cli verify-signature [--sig f]
   [--embedded-only] <file>` verifies a detached signature with the pinned key;
   the release job runs it with `--embedded-only` on the packaged binary so a

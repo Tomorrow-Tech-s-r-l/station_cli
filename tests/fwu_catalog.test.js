@@ -99,12 +99,18 @@ test("pruning keeps the newest images per class and never the one just resolved"
 const { ensureImage } = require("../dist/S1TTXX/fwu/catalog");
 const { testSigner } = require("./helpers/signing");
 
-function localReleases(layout) {
+/**
+ * A local release folder. Every `.bin` gets a `.sig` next to it (selection
+ * only looks for its presence; ensureImage verifies it) unless `unsigned`
+ * lists its path: an unsigned release is never offered.
+ */
+function localReleases(layout, { unsigned = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fwu-dir-"));
   for (const [rel, body] of Object.entries(layout)) {
     const p = path.join(root, rel);
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, body);
+    if (rel.endsWith(".bin") && !unsigned.includes(rel)) fs.writeFileSync(`${p}.sig`, Buffer.alloc(64));
   }
   return root;
 }
@@ -162,6 +168,29 @@ test("dir: the merged/bootloader floor and the CLI floor still apply", async () 
   assert.equal(c.tag, "v3.8.0");
   assert.ok(o.warnings.some((w) => /v4\.0\.0.*no asset/.test(w)));
   assert.ok(o.warnings.some((w) => /v3\.9\.0.*needs station-cli >= 9\.0\.0/.test(w)));
+});
+
+test("dir: a release without its .sig is skipped for the newest signed one; none signed offers nothing", async () => {
+  const root = localReleases(
+    { "v3.3.0/S1TTXX-firmware-3.3.0.bin": "a", "v3.2.0/S1TTXX-firmware-3.2.0.bin": "b" },
+    { unsigned: ["v3.3.0/S1TTXX-firmware-3.3.0.bin"] }
+  );
+  const o = dirOpts(root);
+  const c = await resolveCandidate("interface", o);
+  assert.equal(c.tag, "v3.2.0");
+  assert.ok(o.warnings.some((w) => /v3\.3\.0 .*has no S1TTXX-firmware-3\.3\.0\.bin\.sig/.test(w)), o.warnings.join("\n"));
+
+  const none = localReleases(
+    { "v3.3.0/S1TTXX-firmware-3.3.0.bin": "a" },
+    { unsigned: ["v3.3.0/S1TTXX-firmware-3.3.0.bin"] }
+  );
+  const o2 = dirOpts(none);
+  assert.equal(await resolveCandidate("interface", o2), null);
+  assert.ok(o2.warnings.some((w) => /is signed \(newest unsigned: v3\.3\.0\) — keeping the firmware/.test(w)), o2.warnings.join("\n"));
+
+  // The dev-only override lets the newest unsigned bench build through, as before signing.
+  const o3 = dirOpts(none, { env: { STATION_CLI_ALLOW_UNSIGNED_FIRMWARE: "1" } });
+  assert.equal((await resolveCandidate("interface", o3)).tag, "v3.3.0");
 });
 
 test("dir: the image is copied into the cache and reused when intact", async () => {

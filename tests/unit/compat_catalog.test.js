@@ -22,18 +22,26 @@ const SOURCES = {
   powerbank: { provider: "github", repo: "Tomorrow-Tech-s-r-l/P1TT2C-firmware" },
 };
 
-/** GitHub API shape from a fixture listing, one app image per release. */
+/**
+ * GitHub API shape from a fixture listing, one app image per release, each
+ * with its detached `<image>.sig` (signed era) — the decoy `.sig` listed
+ * FIRST, as the contract's selector tests require (K7/F2).
+ */
 function githubReleases(name, family) {
-  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => ({
-    tag_name: r.tagName,
-    draft: r.isDraft,
-    prerelease: r.isPrerelease,
-    assets: [
-      { name: `${family}-merged-${r.tagName.replace(/^(dev-)?v/, "")}.bin`, url: `https://api.github.com/assets/m${i}`, size: 9 },
-      { name: `${family}-firmware-${r.tagName.replace(/^(dev-)?v/, "")}.bin`, url: `https://api.github.com/assets/${i}`, size: 100 + i },
-      { name: "metadata.json", url: `https://api.github.com/assets/meta${i}`, size: 50 },
-    ],
-  }));
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => {
+    const v = r.tagName.replace(/^(dev-)?v/, "");
+    return {
+      tag_name: r.tagName,
+      draft: r.isDraft,
+      prerelease: r.isPrerelease,
+      assets: [
+        { name: `${family}-firmware-${v}.bin.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 },
+        { name: `${family}-merged-${v}.bin`, url: `https://api.github.com/assets/m${i}`, size: 9 },
+        { name: `${family}-firmware-${v}.bin`, url: `https://api.github.com/assets/${i}`, size: 100 + i },
+        { name: "metadata.json", url: `https://api.github.com/assets/meta${i}`, size: 50 },
+      ],
+    };
+  });
 }
 const boards = githubReleases("S1TTXX-firmware", "S1TTXX");
 const packs = githubReleases("P1TT2C-firmware", "P1TT2C");
@@ -220,21 +228,16 @@ test("installed set: one entry per distinct version, bootloader-only devices lef
 });
 
 // SUM-2: the detached signature published next to the image travels with the
-// candidate, so ensureImage can verify it. A release without one never holds
-// the device class back: the newest SIGNED eligible release is offered; only
-// when none is signed is the newest unsigned one returned, so it is refused
-// as SIGNATURE (visibly) rather than read as "up to date".
+// candidate, so ensureImage can verify it. A release without one is SKIPPED
+// (contract I6): the newest SIGNED eligible release is offered; when none is
+// signed nothing is offered, so the devices keep what they run and the run
+// succeeds (the planner never downgrades a newer installed build).
 const withSignatures = (releases, signedTags) =>
-  releases.map((r, i) => ({
+  releases.map((r) => ({
     ...r,
-    assets: [
-      ...r.assets,
-      ...(signedTags === "all" || signedTags.includes(r.tag_name)
-        ? r.assets
-            .filter((a) => /-firmware-/.test(a.name))
-            .map((a) => ({ name: `${a.name}.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 }))
-        : []),
-    ],
+    assets: r.assets.filter(
+      (a) => !a.name.endsWith(".sig") || signedTags === "all" || signedTags.includes(r.tag_name)
+    ),
   }));
 const stableStation = () =>
   // station-cli v0.3.1 accepts S1TTXX >= 3.0.1, and no pack is docked, so
@@ -267,10 +270,22 @@ test("catalog: a newest release without .sig is passed over for the newest signe
   );
 });
 
-test("catalog: with no signed eligible release, the newest unsigned one is returned to be refused", async () => {
+test("catalog: with no signed eligible release nothing is offered, with one clear line", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, []), o);
+  assert.equal(c, null, "an unsigned release is never offered");
+  assert.ok(
+    o.warnings.some((w) =>
+      /No eligible S1TTXX release .* is signed \(newest unsigned: v3\.0\.3\) — keeping the firmware the devices run now/.test(w)
+    ),
+    o.warnings.join("\n")
+  );
+});
+
+test("catalog: a .sig listed before the image is never taken for the image (K7/F2 decoy)", async () => {
   const o = stableStation();
   const c = await selectGithubCandidate("interface", SOURCES.interface, boards, o);
-  assert.equal(c.tag, "v3.0.3", "the same release a signed listing would offer");
-  assert.equal(c.signatureUrl, null);
-  assert.ok(o.warnings.some((w) => /No eligible S1TTXX release .* is signed/.test(w)), o.warnings.join("\n"));
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.equal(c.assetUrl, `https://api.github.com/assets/${boards.findIndex((r) => r.tag_name === "v3.0.3")}`);
+  assert.match(c.signatureUrl, /\/sig\d+$/);
 });
