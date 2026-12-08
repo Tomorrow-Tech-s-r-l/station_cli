@@ -12,7 +12,8 @@
  * of these hold:
  *   - it is in a shipped runtime component (listed in the release SBOM;
  *     devDependencies are reported, never shipped);
- *   - CVSS score >= 7.0, or the CVE is in CISA's Known Exploited
+ *   - CVSS score >= 7.0, no known score at all (unscored findings count as
+ *     high until scored), or the CVE is in CISA's Known Exploited
  *     Vulnerabilities catalogue;
  *   - a fixed version exists;
  *   - no valid VEX statement (OpenVEX, status not_affected or fixed, with a
@@ -87,8 +88,13 @@ function vexIndex(vex, today) {
     const ids = [v.name, v["@id"], ...(v.aliases || [])].filter(Boolean);
     const label = ids[0] || "(unnamed)";
     if (!["not_affected", "fixed"].includes(st.status)) continue;
-    const reason = st.justification || st.impact_statement || st.status_notes;
-    const review = /review[ -]by:?\s*(\d{4}-\d{2}-\d{2})/i.exec(st.status_notes || "");
+    const notes = String(st.status_notes || "");
+    const reviewRe = /review[ -]by:?\s*(\d{4}-\d{2}-\d{2})/i;
+    const review = reviewRe.exec(notes);
+    // The review date is bookkeeping, not a reason: status_notes counts as
+    // one only for what is left once the "review by" part is removed.
+    const notesReason = notes.replace(reviewRe, "").replace(/[\s.,;:()\-]+/g, " ").trim();
+    const reason = String(st.justification || "").trim() || String(st.impact_statement || "").trim() || notesReason;
     if (!reason) {
       invalid.push(`${label}: no justification, impact_statement or status_notes`);
       continue;
@@ -186,7 +192,9 @@ function evaluate({ osv, sbom, vex = null, kev = null, ignores = [], nodeIndex =
           fix: hasFix(gv, pkg.name),
           vex: vexCovers(vexIdx, ids, pkg.name, pkg.version),
         };
-        f.blocking = f.runtime && ((score !== null && score >= GATE_SCORE) || f.kev) && f.fix && !f.vex;
+        // An unscored finding (no CVSS, no severity word yet) is treated as
+        // high: it blocks until it is scored, fixed or covered by VEX.
+        f.blocking = f.runtime && (score === null || score >= GATE_SCORE || f.kev) && f.fix && !f.vex;
         findings.push(f);
       }
     }
@@ -221,7 +229,7 @@ function report(r) {
     for (const f of r.findings) {
       lines.push(
         `| ${f.blocking ? "YES" : "no"} | ${f.id} | ${f.package}@${f.version} | ${f.runtime ? "yes" : "dev"} | ` +
-          `${f.score ?? "?"} | ${f.kev ? "yes" : "no"} | ${f.fix ? "yes" : "no"} | ${f.vex ? "yes" : "no"} |`
+          `${f.score ?? "unknown"} | ${f.kev ? "yes" : "no"} | ${f.fix ? "yes" : "no"} | ${f.vex ? "yes" : "no"} |`
       );
     }
   }

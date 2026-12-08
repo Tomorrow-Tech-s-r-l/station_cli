@@ -93,6 +93,10 @@ test("build.yml signs and publishes the SBOM, after the binaries, and keeps ever
   assert.ok(files.indexOf("station-cli.cdx.json") > files.indexOf("station-cli-linux-arm64"));
   assert.match(wf, /release-signing\.js sign[\s\S]*?station-cli\.cdx\.json/);
   assert.match(wf, /osv-scanner/);
+  // `--output` is deprecated in osv-scanner v2; a release dropping it would
+  // leave no report and block every release.
+  assert.match(wf, /--output-file osv-report\.json/);
+  assert.doesNotMatch(wf, /--output osv-report/);
   assert.match(wf, /needs: \[build, fwu-e2e, fw-contract, gate, vuln-scan\]/);
 });
 
@@ -153,6 +157,20 @@ test("gate: the GHSA severity word stands in for a missing CVSS score", () => {
   assert.equal(gate.evaluate({ osv: osvReport([f]), sbom: SBOM, today: TODAY }).ok, false);
 });
 
+test("gate: an unscored runtime finding with a fix blocks and reads 'unknown'", () => {
+  const f = finding("chalk", "4.1.2", { score: "" });
+  const r = gate.evaluate({ osv: osvReport([f]), sbom: SBOM, kev: { vulnerabilities: [] }, today: TODAY });
+  assert.equal(r.findings[0].score, null);
+  assert.equal(r.ok, false);
+  assert.equal(r.blocking.length, 1);
+  assert.match(gate.report(r), /\| unknown \|/);
+  // ...but not when it is dev-only or has no fix.
+  const dev = gate.evaluate({ osv: osvReport([finding("typescript", "5.0.0", { score: "" })]), sbom: SBOM, today: TODAY });
+  assert.equal(dev.ok, true, gate.report(dev));
+  const nofix = gate.evaluate({ osv: osvReport([finding("chalk", "4.1.2", { score: "", fixed: null })]), sbom: SBOM, today: TODAY });
+  assert.equal(nofix.ok, true, gate.report(nofix));
+});
+
 function vex(statement) {
   return { "@context": "https://openvex.dev/ns/v0.2.0", statements: [statement] };
 }
@@ -182,6 +200,22 @@ test("gate: a valid VEX statement exempts; no reason or an expired review date d
     today: TODAY,
   });
   assert.equal(otherProduct.ok, false, "a statement about another product exempts nothing");
+
+  const { justification, ...noReason } = base;
+  assert.ok(justification);
+  const dateOnly = gate.evaluate({ osv, sbom: SBOM, vex: vex({ ...noReason, status_notes: "review by 2027-03-01" }), today: TODAY });
+  assert.equal(dateOnly.ok, false, "a review date alone is not a reason");
+  assert.ok(dateOnly.warnings.some((w) => /no justification/.test(w)));
+  const idx = gate.vexIndex(vex({ ...noReason, status_notes: "review by 2027-03-01" }), TODAY);
+  assert.equal(idx.byId.size, 0);
+
+  const notesReason = gate.evaluate({
+    osv,
+    sbom: SBOM,
+    vex: vex({ ...noReason, status_notes: "Only reached from the dev-only flasher. Review by 2027-03-01." }),
+    today: TODAY,
+  });
+  assert.equal(notesReason.ok, true, "a reason written in status_notes besides the date counts");
 });
 
 test("gate: osv-scanner ignores need a reason and an ignoreUntil date", () => {

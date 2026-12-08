@@ -228,14 +228,15 @@ binaries, `metadata.json` and `station-cli --version` (C5) are unchanged.
 runs osv-scanner (pinned version and sha256) on `package-lock.json`, then
 `scripts/vuln-gate.js`. The release job needs it, so a red gate publishes
 nothing. A finding blocks only when ALL hold: the package is in the runtime
-SBOM; CVSS ≥ 7.0 or the CVE is in CISA's Known Exploited Vulnerabilities
-catalogue; a fixed version exists; and no valid VEX statement covers it.
+SBOM; CVSS ≥ 7.0, no known score at all (treated as high until scored),
+or the CVE is in CISA's Known Exploited Vulnerabilities catalogue; a fixed version exists; and no valid VEX statement covers it.
 Everything else is listed in the job summary (`vuln-report.md`, artifact
 `station-cli-sbom` with the raw `osv-report.json`, kept 14 days).
 
 - **Exceptions** live in `security/vex.openvex.json` (OpenVEX 0.2.0):
   status `not_affected` or `fixed`, scoped to the package purl, with a
-  justification or impact statement and `review by YYYY-MM-DD` in
+  justification or impact statement (or a reason written in
+  `status_notes` besides the date) and `review by YYYY-MM-DD` in
   `status_notes`. A statement past its review date stops exempting and the
   gate says so. `osv-scanner.toml` ignores are a last resort and each must
   carry `reason` and `ignoreUntil`; otherwise the gate fails.
