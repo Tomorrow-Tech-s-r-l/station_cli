@@ -311,6 +311,9 @@ export async function selectGithubCandidate(
     }
   };
 
+  // The newest eligible release without a signature, returned only when no
+  // eligible release is signed (see below).
+  let newestUnsigned: { candidate: ReleaseCandidate; notes: string[] } | null = null;
   for (const entry of eligible) {
     const tag = entry.classified.tag;
     const asset = (entry.release.assets ?? []).find((a) => !!a.name && rules.accepts(a.name));
@@ -348,15 +351,17 @@ export async function selectGithubCandidate(
       );
       minCliVersion = cliFloor ? [cliFloor.major, cliFloor.minor, cliFloor.patch] : null;
     }
-    flushSkipped();
-    for (const note of verdict.notes) opts.warnings.push(`compatibility: ${note}`);
-
     // The detached signature published with the image. A release without
-    // one is still offered: ensureImage refuses it, loudly, rather than this
-    // quietly falling back to an older release.
+    // one is never installable, so it does not hold the device class back:
+    // the newest SIGNED eligible release is offered instead, and the unsigned
+    // one is named in a warning. Only when no eligible release is signed is
+    // the newest unsigned one returned, so ensureImage refuses it as
+    // SIGNATURE (before downloading it) and the gap is visible to support
+    // instead of reading as "up to date".
     const sigAsset = (entry.release.assets ?? []).find((a) => a.name === `${asset.name}${SIGNATURE_SUFFIX}`);
+    const signatureUrl = sigAsset?.url ?? sigAsset?.browser_download_url ?? null;
     const v = entry.classified.version;
-    return {
+    const candidate: ReleaseCandidate = {
       kind,
       tag,
       version: [v.major, v.minor, v.patch],
@@ -366,7 +371,7 @@ export async function selectGithubCandidate(
       assetSizeBytes: asset.size ?? 0,
       minCliVersion,
       digest: asset.digest ?? null,
-      signatureUrl: sigAsset?.url ?? sigAsset?.browser_download_url ?? null,
+      signatureUrl,
       compat: {
         sequence: doc.sequence,
         origin: opts.compat?.origin ?? "none",
@@ -375,9 +380,28 @@ export async function selectGithubCandidate(
         untestedLegacy: verdict.untestedLegacy,
       },
     };
+    if (!signatureUrl) {
+      opts.warnings.push(
+        `Release ${tag} of ${repo} publishes no ${asset.name}${SIGNATURE_SUFFIX} — not installable ` +
+          `(SUM-2: unsigned firmware is never flashed); looking for an older signed release.`
+      );
+      if (!newestUnsigned) newestUnsigned = { candidate, notes: verdict.notes };
+      continue;
+    }
+    flushSkipped();
+    for (const note of verdict.notes) opts.warnings.push(`compatibility: ${note}`);
+    return candidate;
   }
 
   flushSkipped();
+  if (newestUnsigned) {
+    opts.warnings.push(
+      `No eligible ${component} release of ${repo} is signed — offering ${newestUnsigned.candidate.tag}, ` +
+        `which will be refused as SIGNATURE until its ${SIGNATURE_SUFFIX} is published.`
+    );
+    for (const note of newestUnsigned.notes) opts.warnings.push(`compatibility: ${note}`);
+    return newestUnsigned.candidate;
+  }
   return null;
 }
 
@@ -585,6 +609,33 @@ export async function ensureImage(
 
   await fs.promises.rm(cachePath, { force: true });
   await fs.promises.rm(sigPath, { force: true });
+
+  // Logs a refused image and leaves nothing of it in the cache.
+  const refuseSignature = async (e: unknown): Promise<never> => {
+    await fs.promises.rm(cachePath, { force: true });
+    await fs.promises.rm(sigPath, { force: true });
+    const err = e instanceof SignatureError ? e : new SignatureError(`${label}: ${(e as Error).message}`);
+    opts.log?.error("firmware image refused: signature verification failed", {
+      asset: candidate.assetName,
+      tag: candidate.tag,
+      kind: candidate.kind,
+      error: err.message,
+    });
+    throw err;
+  };
+
+  // The signature first: it is 64 bytes, the image may be megabytes. A
+  // release that publishes none (or whose .sig cannot be fetched) is refused
+  // before the image is downloaded, so a station on metered LTE does not pull
+  // a full image on every run only to throw it away.
+  if (!unsigned) {
+    try {
+      await fetchSignature(candidate, sigPath, opts, label);
+    } catch (e) {
+      await refuseSignature(e);
+    }
+  }
+
   let written: number;
   if (candidate.assetUrl.startsWith("file://")) {
     // `dir` provider: copied through a .part file like a download, so a
@@ -632,19 +683,9 @@ export async function ensureImage(
     noteUnsigned(candidate, opts);
   } else {
     try {
-      await fetchSignature(candidate, sigPath, opts, label);
       assertSigned(await fs.promises.readFile(cachePath), sigPath, trustedKeysFor(opts), label);
     } catch (e) {
-      await fs.promises.rm(cachePath, { force: true });
-      await fs.promises.rm(sigPath, { force: true });
-      const err = e instanceof SignatureError ? e : new SignatureError(`${label}: ${(e as Error).message}`);
-      opts.log?.error("firmware image refused: signature verification failed", {
-        asset: candidate.assetName,
-        tag: candidate.tag,
-        kind: candidate.kind,
-        error: err.message,
-      });
-      throw err;
+      await refuseSignature(e);
     }
   }
 

@@ -141,6 +141,17 @@ for (const [name, setup, why] of [
     },
     /does not verify/,
   ],
+  [
+    "a modified signature",
+    (signer) => {
+      const r = dirRelease(signer);
+      const sig = fs.readFileSync(`${r.file}.sig`);
+      sig[10] ^= 0x01;
+      fs.writeFileSync(`${r.file}.sig`, sig);
+      return { ...r, key: signer.pubFile };
+    },
+    /does not verify/,
+  ],
   ["a missing .sig", (signer) => ({ ...dirRelease(null), key: signer.pubFile }), /publishes no .*\.sig/],
   ["a signature by another key", (signer) => ({ ...dirRelease(testSigner()), key: signer.pubFile }), /does not verify/],
   ["the placeholder key", (signer) => ({ ...dirRelease(signer), key: null }), /no release-signing public key/],

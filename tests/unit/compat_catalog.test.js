@@ -220,26 +220,57 @@ test("installed set: one entry per distinct version, bootloader-only devices lef
 });
 
 // SUM-2: the detached signature published next to the image travels with the
-// candidate, so ensureImage can verify it; a release without one is still
-// selected (and then refused, loudly) rather than silently skipped for an
-// older release.
-test("catalog: the candidate carries the URL of its image's .sig asset, or null", async () => {
-  const signed = boards.map((r, i) => ({
+// candidate, so ensureImage can verify it. A release without one never holds
+// the device class back: the newest SIGNED eligible release is offered; only
+// when none is signed is the newest unsigned one returned, so it is refused
+// as SIGNATURE (visibly) rather than read as "up to date".
+const withSignatures = (releases, signedTags) =>
+  releases.map((r, i) => ({
     ...r,
     assets: [
       ...r.assets,
-      ...r.assets
-        .filter((a) => /-firmware-/.test(a.name))
-        .map((a) => ({ name: `${a.name}.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 })),
+      ...(signedTags === "all" || signedTags.includes(r.tag_name)
+        ? r.assets
+            .filter((a) => /-firmware-/.test(a.name))
+            .map((a) => ({ name: `${a.name}.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 }))
+        : []),
     ],
   }));
-  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
-  const c = await selectGithubCandidate("interface", SOURCES.interface, signed, o);
+const stableStation = () =>
+  // station-cli v0.3.1 accepts S1TTXX >= 3.0.1, and no pack is docked, so
+  // both v3.0.3 and v3.0.1 are eligible here.
+  opts({ cliVersion: [0, 3, 1], cliTag: "v0.3.1", interfaces: [device("interface", "3.0.0")] });
+
+test("catalog: the candidate carries the URL of its image's .sig asset", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, "all"), o);
   assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
   assert.match(c.signatureUrl, /^https:\/\/api\.github\.com\/assets\/sig\d+$/);
+  assert.ok(!o.warnings.some((w) => /publishes no|is signed/.test(w)), o.warnings.join("\n"));
+});
 
-  const o2 = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
-  const unsigned = await selectGithubCandidate("interface", SOURCES.interface, boards, o2);
-  assert.equal(unsigned.tag, c.tag, "selection is unchanged by a missing signature");
-  assert.equal(unsigned.signatureUrl, null);
+test("catalog: a newest release without .sig is passed over for the newest signed one", async () => {
+  const all = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, "all"), stableStation());
+  const o = stableStation();
+  const signedOlder = withSignatures(
+    boards,
+    boards.map((r) => r.tag_name).filter((t) => t !== all.tag)
+  );
+  const c = await selectGithubCandidate("interface", SOURCES.interface, signedOlder, o);
+  assert.ok(c, "an older signed release is offered");
+  assert.equal(all.tag, "v3.0.3");
+  assert.equal(c.tag, "v3.0.1", "the newest signed one, never the unsigned newest");
+  assert.ok(c.signatureUrl, "the offered release is signed");
+  assert.ok(
+    o.warnings.some((w) => w.includes(`Release ${all.tag} `) && /publishes no .*\.sig/.test(w)),
+    o.warnings.join("\n")
+  );
+});
+
+test("catalog: with no signed eligible release, the newest unsigned one is returned to be refused", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, boards, o);
+  assert.equal(c.tag, "v3.0.3", "the same release a signed listing would offer");
+  assert.equal(c.signatureUrl, null);
+  assert.ok(o.warnings.some((w) => /No eligible S1TTXX release .* is signed/.test(w)), o.warnings.join("\n"));
 });
