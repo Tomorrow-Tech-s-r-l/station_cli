@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { assetRules, resolveCandidate, pruneCache } = require("../dist/S1TTXX/fwu/catalog");
+const { assetRules, pickImageAsset, resolveCandidate, pruneCache } = require("../dist/S1TTXX/fwu/catalog");
 
 test("default rules pick the application image for each device class", () => {
   assert.equal(assetRules("interface").accepts("S1TTXX-firmware-3.1.0.bin"), true);
@@ -43,6 +43,38 @@ test("a source can rename its assets", () => {
   const src = { provider: "github", repo: "a/b", assetPattern: "^board-app-v[0-9.]+\\.bin$" };
   assert.equal(assetRules("interface", src).accepts("board-app-v2.0.1.bin"), true);
   assert.equal(assetRules("interface", src).accepts("S1TTXX-firmware-3.1.0.bin"), false);
+});
+
+test("trace builds, SBOMs and signatures are never OTA images, whatever the pattern", () => {
+  const permissive = { provider: "github", repo: "a/b", assetPattern: ".*" };
+  for (const rules of [assetRules("interface"), assetRules("interface", permissive)]) {
+    assert.equal(rules.accepts("S1TTXX-firmware-3.1.0-trace.bin"), false);
+    assert.equal(rules.accepts("S1TTXX-trace-3.1.0.bin"), false);
+    assert.equal(rules.accepts("S1TTXX-firmware-3.1.0.spdx.json"), false);
+    assert.equal(rules.accepts("S1TTXX-firmware-3.1.0.cdx.json"), false);
+    assert.equal(rules.accepts("S1TTXX-firmware-3.1.0-sbom.bin"), false);
+    assert.equal(rules.accepts("S1TTXX-firmware-3.1.0.bin.sig"), false);
+  }
+});
+
+test("pickImageAsset: canonical name first, a lone match next, several is ambiguous", () => {
+  const rules = assetRules("interface");
+  const v = [3, 1, 0];
+  assert.deepEqual(
+    pickImageAsset(["S1TTXX-firmware-3.1.0-x.bin", "S1TTXX-firmware-3.1.0.bin", "S1TTXX-firmware-3.1.0.bin.sig"], rules, "S1TTXX", v),
+    { kind: "image", name: "S1TTXX-firmware-3.1.0.bin" }
+  );
+  assert.deepEqual(pickImageAsset(["S1TTXX-firmware-3.1.0-x.bin"], rules, "S1TTXX", v), {
+    kind: "image",
+    name: "S1TTXX-firmware-3.1.0-x.bin",
+  });
+  assert.deepEqual(pickImageAsset(["S1TTXX-firmware-3.1.0-y.bin", "S1TTXX-firmware-3.1.0-x.bin"], rules, "S1TTXX", v), {
+    kind: "ambiguous",
+    names: ["S1TTXX-firmware-3.1.0-x.bin", "S1TTXX-firmware-3.1.0-y.bin"],
+  });
+  // The canonical name of ANOTHER version does not count as canonical here.
+  assert.equal(pickImageAsset(["S1TTXX-firmware-3.0.9.bin", "S1TTXX-firmware-3.1.0-x.bin"], rules, "S1TTXX", v).kind, "ambiguous");
+  assert.deepEqual(pickImageAsset(["metadata.json", "S1TTXX-merged-3.1.0.bin", undefined], rules, "S1TTXX", v), { kind: "none" });
 });
 
 test("an unconfigured device class resolves to nothing, without touching the network", async () => {
@@ -168,6 +200,32 @@ test("dir: the merged/bootloader floor and the CLI floor still apply", async () 
   assert.equal(c.tag, "v3.8.0");
   assert.ok(o.warnings.some((w) => /v4\.0\.0.*no asset/.test(w)));
   assert.ok(o.warnings.some((w) => /v3\.9\.0.*needs station-cli >= 9\.0\.0/.test(w)));
+});
+
+test("dir: the canonical image wins; several without it skip only that release", async () => {
+  const root = localReleases({
+    "v3.3.0/S1TTXX-firmware-3.3.0-a.bin": "a",
+    "v3.3.0/S1TTXX-firmware-3.3.0-b.bin": "b",
+    "v3.2.0/S1TTXX-firmware-3.2.0-trace.bin": "trace",
+    "v3.2.0/S1TTXX-firmware-3.2.0-extra.bin": "extra",
+    "v3.2.0/S1TTXX-firmware-3.2.0.bin": "good",
+    "v3.2.0/S1TTXX-firmware-3.2.0.spdx.json": "{}",
+  });
+  const o = dirOpts(root);
+  const c = await resolveCandidate("interface", o);
+  assert.equal(c.tag, "v3.2.0");
+  assert.equal(c.assetName, "S1TTXX-firmware-3.2.0.bin");
+  assert.ok(o.warnings.some((w) => /v3\.3\.0 .*several OTA images/.test(w)), o.warnings.join("\n"));
+
+  const flat = localReleases({
+    "P1TT2C-firmware-3.4.0-a.bin": "a",
+    "P1TT2C-firmware-3.4.0-b.bin": "b",
+    "P1TT2C-firmware-3.3.0.bin": "ok",
+  });
+  const o2 = dirOpts(flat);
+  const c2 = await resolveCandidate("powerbank", o2);
+  assert.equal(c2.tag, "v3.3.0");
+  assert.ok(o2.warnings.some((w) => /v3\.4\.0 .*several OTA images/.test(w)), o2.warnings.join("\n"));
 });
 
 test("dir: a release without its .sig is skipped for the newest signed one; none signed offers nothing", async () => {

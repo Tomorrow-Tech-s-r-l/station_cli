@@ -83,8 +83,51 @@ const DEFAULT_ACCEPT: Record<TargetKind, string> = {
  * the CRC check passes, the header is stamped, and the device jumps into
  * garbage — bricked until someone attaches a programmer. A source's
  * `rejectPattern` can add to this floor; nothing can remove it.
+ *
+ * Also never an OTA image: a serial-trace debug build (`trace`, bench only),
+ * a software bill of materials (`sbom`, `.spdx…`, `.cdx…`, EN 18031-1 GEC-1)
+ * or a detached signature (`.sig`), whatever a permissive `assetPattern`
+ * would let through.
  */
-const REJECT_FLOOR = /(merged|bootloader)/i;
+const REJECT_FLOOR = /(merged|bootloader|trace|sbom|\.spdx(\.json)?$|\.cdx(\.json)?$|\.sig$)/i;
+
+/**
+ * The one application image of a release, from its asset names.
+ *
+ * Only names the rules accept are candidates. Of those, the canonical
+ * `<component>-firmware-<version>.bin` for the release's own version wins
+ * outright; otherwise a single remaining candidate is used. Several
+ * candidates and no canonical name is AMBIGUOUS: the release is skipped
+ * (never fatal) rather than flashing whichever happened to be listed first.
+ */
+export type ImagePick =
+  | { kind: "image"; name: string }
+  | { kind: "none" }
+  | { kind: "ambiguous"; names: string[] };
+
+export function pickImageAsset(
+  names: ReadonlyArray<string | undefined | null>,
+  rules: { accepts: (name: string) => boolean },
+  component: string,
+  version: Version | null
+): ImagePick {
+  const accepted = [...new Set(names.filter((n): n is string => !!n && rules.accepts(n)))];
+  if (accepted.length === 0) return { kind: "none" };
+  if (version) {
+    const canonical = `${component}-firmware-${formatVersion(version)}.bin`.toLowerCase();
+    const exact = accepted.filter((n) => n.toLowerCase() === canonical);
+    if (exact.length === 1) return { kind: "image", name: exact[0] };
+  }
+  if (accepted.length === 1) return { kind: "image", name: accepted[0] };
+  return { kind: "ambiguous", names: accepted.sort() };
+}
+
+function ambiguousLine(release: string, where: string, names: string[]): string {
+  return (
+    `Release ${release} of ${where} has several OTA images (${names.join(", ")}) and none is the ` +
+    `canonical name — skipping it rather than guess.`
+  );
+}
 
 /** Upper bound on an application image, as a sanity check before flashing. */
 const MAX_IMAGE_BYTES = 256 * 1024;
@@ -316,7 +359,19 @@ export async function selectGithubCandidate(
   let newestUnsigned: string | null = null;
   for (const entry of eligible) {
     const tag = entry.classified.tag;
-    const asset = (entry.release.assets ?? []).find((a) => !!a.name && rules.accepts(a.name));
+    const assets = entry.release.assets ?? [];
+    const cv = entry.classified.version;
+    const pick = pickImageAsset(
+      assets.map((a) => a.name),
+      rules,
+      component,
+      [cv.major, cv.minor, cv.patch]
+    );
+    if (pick.kind === "ambiguous") {
+      skipped.push(ambiguousLine(tag, repo, pick.names));
+      continue;
+    }
+    const asset = pick.kind === "image" ? assets.find((a) => a.name === pick.name) : undefined;
     if (!asset || !asset.name) {
       skipped.push(`Release ${tag} of ${repo} has no asset matching ${rules.describe} — skipping.`);
       continue;
@@ -444,15 +499,23 @@ async function resolveLocalCandidate(
     dir: string;
     asset: string;
   }
+  const component = COMPONENT_OF[kind];
   const found: LocalRelease[] = [];
+  // Flat files grouped by the version in their name: two images of one
+  // version are as ambiguous as two in one release folder.
+  const flat = new Map<string, { version: Version; names: string[] }>();
   for (const e of entries) {
     if (e.isDirectory()) {
       const dir = path.join(root, e.name);
       const files = await fs.promises.readdir(dir).catch(() => [] as string[]);
-      const asset = files.find((f) => rules.accepts(f));
       const version = parseVersion(versionStringFromTag(e.name));
       if (!version) continue;
-      if (!asset) {
+      const pick = pickImageAsset(files, rules, component, version);
+      if (pick.kind === "ambiguous") {
+        opts.warnings.push(ambiguousLine(e.name, root, pick.names));
+        continue;
+      }
+      if (pick.kind === "none") {
         opts.warnings.push(`Release ${e.name} in ${root} has no asset matching ${rules.describe} — skipping.`);
         continue;
       }
@@ -461,14 +524,27 @@ async function resolveLocalCandidate(
         version,
         prerelease: e.name.startsWith("dev-") || files.includes("PRERELEASE"),
         dir,
-        asset,
+        asset: pick.name,
       });
     } else if (e.isFile() && rules.accepts(e.name)) {
       const m = /(\d+\.\d+(?:\.\d+)?)/.exec(e.name);
       const version = m ? parseVersion(m[1]) : null;
       if (!version) continue;
-      found.push({ tag: `v${formatVersion(version)}`, version, prerelease: false, dir: root, asset: e.name });
+      const key = formatVersion(version);
+      const group = flat.get(key) ?? { version, names: [] };
+      group.names.push(e.name);
+      flat.set(key, group);
     }
+  }
+  for (const [key, group] of flat) {
+    const tag = `v${key}`;
+    const pick = pickImageAsset(group.names, rules, component, group.version);
+    if (pick.kind === "ambiguous") {
+      opts.warnings.push(ambiguousLine(tag, root, pick.names));
+      continue;
+    }
+    if (pick.kind === "none") continue;
+    found.push({ tag, version: group.version, prerelease: false, dir: root, asset: pick.name });
   }
 
   const eligible = found

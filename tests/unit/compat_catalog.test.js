@@ -149,6 +149,68 @@ test("catalog: drafts and tags outside the grammar are ignored", async () => {
   assert.equal((await selectGithubCandidate("interface", SOURCES.interface, [...extra, ...boards], o)).tag, "v3.0.3");
 });
 
+test("catalog: the canonical image wins over trace builds, SBOMs and decoys listed first", async () => {
+  const listing = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-trace.bin", url: "https://api.github.com/assets/trace", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3.spdx.json", url: "https://api.github.com/assets/spdx", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3.cdx.json", url: "https://api.github.com/assets/cdx", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-debug.bin", url: "https://api.github.com/assets/debug", size: 7 },
+            ...r.assets,
+          ],
+        }
+  );
+  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c = await selectGithubCandidate("interface", SOURCES.interface, listing, o);
+  assert.equal(c.tag, "v3.0.3");
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.match(c.signatureUrl, /sig/);
+});
+
+test("catalog: several OTA images and no canonical name skip that release, not the run", async () => {
+  const listing = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-a.bin", url: "https://api.github.com/assets/a", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-a.bin.sig", url: "https://api.github.com/assets/as", size: 64 },
+            { name: "S1TTXX-firmware-3.0.3-b.bin", url: "https://api.github.com/assets/b", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-b.bin.sig", url: "https://api.github.com/assets/bs", size: 64 },
+          ],
+        }
+  );
+  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c = await selectGithubCandidate("interface", SOURCES.interface, listing, o);
+  assert.notEqual(c?.tag, "v3.0.3", "an ambiguous release is never offered");
+  assert.ok(
+    o.warnings.some((w) => /v3\.0\.3 .*several OTA images \(S1TTXX-firmware-3\.0\.3-a\.bin, S1TTXX-firmware-3\.0\.3-b\.bin\).*skipping/.test(w)),
+    o.warnings.join("\n")
+  );
+
+  // One non-canonical image alone is still used (older naming).
+  const single = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-a.bin", url: "https://api.github.com/assets/a", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-a.bin.sig", url: "https://api.github.com/assets/as", size: 64 },
+          ],
+        }
+  );
+  const o2 = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c2 = await selectGithubCandidate("interface", SOURCES.interface, single, o2);
+  assert.equal(c2.tag, "v3.0.3");
+  assert.equal(c2.assetName, "S1TTXX-firmware-3.0.3-a.bin");
+});
+
 // --- where compatibility.json comes from ---------------------------------------
 
 function tmp() {
