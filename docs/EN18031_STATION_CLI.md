@@ -2,7 +2,9 @@
 
 This file covers station-cli's part of the EN 18031-1 work for the S1TT30
 station: how board and powerbank firmware is authenticated before it is
-flashed (SUM-2), and the limits that remain. The installer repository
+flashed (SUM-2), how station-cli itself stays updated (SUM-3), its software
+bill of materials and known-vulnerability handling (GEC-1), and the limits
+that remain. The installer repository
 (`amperry_kiosk_app_installer_cli`) holds the station-wide evidence
 (firewall, SSH switch, time service, installer verification), and the kiosk
 repository (`docs/EN18031_KIOSK.md`) covers how the kiosk verifies
@@ -171,6 +173,88 @@ a dev build of station-cli.
   so without this every run would pull the full image again
   (`tests/fwu_http.test.js`).
 
+- **Which asset is the image.** Of the release assets the device-class rule
+  accepts (`^S1TTXX-firmware-[0-9][^/]*\.bin$` / `^P1TT2C-firmware-…`, contract
+  S8), the canonical `<component>-firmware-<version>.bin` of the release's own
+  version is taken; a single other match is used as before; several matches
+  and no canonical name make the release AMBIGUOUS: it is skipped with a
+  warning and the next older eligible release is considered (never fatal,
+  never "the first one listed"). Serial-trace builds (`trace`), SBOMs
+  (`sbom`, `.spdx…`, `.cdx…`) and signatures (`.sig`) are refused by the
+  same floor as `merged`/`bootloader`, which no `assetPattern` can lift.
+  Tests: `tests/fwu_catalog.test.js` "pickImageAsset …", "trace builds,
+  SBOMs …", "dir: the canonical image wins …";
+  `tests/unit/compat_catalog.test.js` "catalog: the canonical image wins …",
+  "catalog: several OTA images …".
+
+## SUM-3: station-cli kept up to date automatically
+
+station-cli has no updater of its own. Kiosks from 1.4.0+26 install exactly
+the station-cli release compatibility.json selects for their kiosk version
+(update-compatibility contract, class F), and the hardened kiosk verifies
+`station-cli-linux-arm64.sig` before installing it (kiosk evidence,
+`docs/EN18031_KIOSK.md`). Older kiosks still in the field pull GitHub
+"Latest" (contract rule C4). A security fix therefore reaches stations as a new
+station-cli release plus a compatibility.json entry, with no action on the
+station. The firmware it flashes is updated by the same automatic `fw-apply`
+run (SUM-2 table above). Operating-system packages are covered by the
+installer (`amperry-os-update`), not here.
+
+## GEC-1: software bill of materials and known vulnerabilities
+
+**What is published.** Every release carries `station-cli.cdx.json`
+(CycloneDX 1.5 JSON) and its detached Ed25519 signature
+`station-cli.cdx.json.sig`, signed with the same release key as the
+binaries and checked, like them, by the packaged x64 binary with its
+embedded key before publishing. It lists:
+
+- every runtime npm package with exact version, purl and integrity hash, as
+  `package-lock.json` pins them (`npm sbom --omit dev --sbom-format
+  cyclonedx --package-lock-only`; devDependencies such as `pkg`, `typescript`
+  are build tools and never shipped; `scripts/sbom.js` fails if one leaks in);
+- the Node.js runtime pkg embeds in each executable (component `node`, type
+  `platform`, with CPE `cpe:2.3:a:nodejs:node.js:<version>`). Its version is
+  the one the locked `@yao-pkg/pkg-fetch` builds for the single Node major in
+  `pkg.targets` (`node scripts/sbom.js node-runtime`; 22.23.4 with
+  pkg-fetch 3.6.7).
+
+The asset names match no selector stations use (contract §3: not
+`station-cli-linux-arm64`, not `metadata.json`/`compatibility.json`, no
+`.bin`, no `arm64` + `.tar.gz`); signatures follow C8 (`<name>.sig`). The
+binaries, `metadata.json` and `station-cli --version` (C5) are unchanged.
+
+**Known-vulnerability gate.** The `vuln-scan` job in
+`.github/workflows/build.yml` (GitHub-hosted, push to `development`/`main`)
+runs osv-scanner (pinned version and sha256) on `package-lock.json`, then
+`scripts/vuln-gate.js`. The release job needs it, so a red gate publishes
+nothing. A finding blocks only when ALL hold: the package is in the runtime
+SBOM; CVSS ≥ 7.0 or the CVE is in CISA's Known Exploited Vulnerabilities
+catalogue; a fixed version exists; and no valid VEX statement covers it.
+Everything else is listed in the job summary (`vuln-report.md`, artifact
+`station-cli-sbom` with the raw `osv-report.json`, kept 14 days).
+
+- **Exceptions** live in `security/vex.openvex.json` (OpenVEX 0.2.0):
+  status `not_affected` or `fixed`, scoped to the package purl, with a
+  justification or impact statement and `review by YYYY-MM-DD` in
+  `status_notes`. A statement past its review date stops exempting and the
+  gate says so. `osv-scanner.toml` ignores are a last resort and each must
+  carry `reason` and `ignoreUntil`; otherwise the gate fails.
+- **Embedded Node.js.** Not in the lockfile, so osv-scanner cannot see it.
+  The gate compares it with nodejs.org's release index and warns when a
+  newer security release of the same major exists; the fix is a
+  pkg/pkg-fetch bump and a new release. This is a warning, not a block,
+  because the runtime is chosen by pkg-fetch and may lag upstream by days.
+- **Unavailable feeds.** Without the KEV catalogue the CVSS rule still
+  applies and the report says so; a missing or empty osv-scanner report is
+  never a pass.
+- **Monitoring between releases** (nightly re-scan of published SBOMs, issue
+  per finding, triage deadlines) is run fleet-wide from the installer
+  repository; see the technical file, documents 07 and 08.
+
+Tests: `tests/unit/sbom_vuln_gate.test.js` (SBOM content, runtime-only rule,
+asset-name selectors, workflow wiring, every gate rule, VEX validity and
+expiry, ignore policy, CLI exit codes).
+
 ## Merge prerequisites
 
 The real public key is pinned (`keys/release-signing.pub`, fingerprint
@@ -185,3 +269,7 @@ missing from this repository, so before merging into `development` or
    allows (installer `scripts/release-signing/sign-existing-releases.sh`).
    Without them a verifying station-cli breaks nothing — devices keep their
    firmware and the run succeeds — but no firmware update happens.
+3. the first release after this change publishes two extra assets,
+   `station-cli.cdx.json` and `.sig`; nothing to configure (the vuln-scan
+   job needs no secret). If it turns red on a runtime finding, bump the
+   dependency or add a reviewed VEX statement; never an open-ended ignore.
