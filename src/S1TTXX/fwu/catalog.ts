@@ -17,6 +17,15 @@ import { FirmwareSourceConfig } from "../../config/schema";
 import { ComponentId, classifyTag, compareSemVer, parseSemVer } from "../../compat/semver";
 import { InstalledComponent, channelFloor, checkInstall, stationChannel } from "../../compat/compatibility";
 import { CompatLoad } from "../../compat/source";
+import { JsonlLog } from "../../utils/jsonl_log";
+import {
+  SIGNATURE_SUFFIX,
+  SignatureError,
+  TrustedKeys,
+  assertSigned,
+  loadTrustedKeys,
+  unsignedAllowed,
+} from "../../utils/release_signature";
 
 /**
  * Resolves which firmware build each device class *should* be running, from
@@ -86,6 +95,9 @@ const MAX_RELEASE_PAGES = 5;
 /** Wall-clock ceiling on one image download, on top of the socket idle timeout. */
 const DOWNLOAD_DEADLINE_MS = 10 * 60 * 1000;
 
+/** Upper bound on a detached signature download (a raw Ed25519 one is 64 B). */
+const MAX_SIGNATURE_BYTES = 4 * 1024;
+
 interface GitHubAsset {
   name?: string;
   url?: string;
@@ -138,6 +150,36 @@ export interface CatalogOptions {
    * they are and as this run leaves them) lists its releases once.
    */
   releaseCache?: Map<string, GitHubRelease[]>;
+  /**
+   * Configured release-signing public key file (`firmware.releaseSigningKey`).
+   * The key packed into the executable is always trusted as well.
+   */
+  releaseSigningKey?: string | null;
+  /** Keys already loaded for this run; loaded from `releaseSigningKey` when absent. */
+  trustedKeys?: TrustedKeys;
+  /** Where a refused image is logged. */
+  log?: JsonlLog;
+  /** Environment read for the dev-only unsigned override. Default process.env. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The trusted release-signing keys for a catalog run, loaded once. */
+export function trustedKeysFor(opts: CatalogOptions): TrustedKeys {
+  if (!opts.trustedKeys) opts.trustedKeys = loadTrustedKeys(opts.releaseSigningKey ?? null);
+  return opts.trustedKeys;
+}
+
+/**
+ * True when an image of this candidate may go unsigned: only a `dir` source
+ * (an unpublished bench build) that has no `.sig` next to it, and only with
+ * the dev-only override set. Never a GitHub release.
+ */
+export function unsignedPermitted(candidate: ReleaseCandidate, opts: CatalogOptions): boolean {
+  return (
+    candidate.assetUrl.startsWith("file://") &&
+    !candidate.signatureUrl &&
+    unsignedAllowed(opts.env ?? process.env)
+  );
 }
 
 /** The accept/reject pair actually applied for a source. */
@@ -309,6 +351,10 @@ export async function selectGithubCandidate(
     flushSkipped();
     for (const note of verdict.notes) opts.warnings.push(`compatibility: ${note}`);
 
+    // The detached signature published with the image. A release without
+    // one is still offered: ensureImage refuses it, loudly, rather than this
+    // quietly falling back to an older release.
+    const sigAsset = (entry.release.assets ?? []).find((a) => a.name === `${asset.name}${SIGNATURE_SUFFIX}`);
     const v = entry.classified.version;
     return {
       kind,
@@ -320,6 +366,7 @@ export async function selectGithubCandidate(
       assetSizeBytes: asset.size ?? 0,
       minCliVersion,
       digest: asset.digest ?? null,
+      signatureUrl: sigAsset?.url ?? sigAsset?.browser_download_url ?? null,
       compat: {
         sequence: doc.sequence,
         origin: opts.compat?.origin ?? "none",
@@ -410,6 +457,11 @@ async function resolveLocalCandidate(
     }
     const file = path.join(r.dir, r.asset);
     const stat = await fs.promises.stat(file);
+    const sigFile = `${file}${SIGNATURE_SUFFIX}`;
+    const hasSig = await fs.promises
+      .stat(sigFile)
+      .then((st) => st.isFile())
+      .catch(() => false);
     return {
       kind,
       tag: r.tag,
@@ -420,6 +472,7 @@ async function resolveLocalCandidate(
       assetSizeBytes: stat.size,
       minCliVersion,
       digest: null,
+      signatureUrl: hasSig ? `file://${sigFile}` : null,
     };
   }
   return null;
@@ -501,10 +554,15 @@ function cacheFileName(c: ReleaseCandidate): string {
  * Ensures the candidate's image is in the cache and returns its path.
  *
  * A cached file is reused only when its size — and digest, when GitHub
- * reports one — matches. Anything else is re-downloaded: a stale or truncated
- * image that passed the bootloader's CRC by coincidence is exactly the
- * failure mode that bricks a board. After a successful fetch, older images of
- * the same device class are pruned.
+ * reports one — matches, AND its detached signature (cached next to it as
+ * `<image>.sig`) verifies against the pinned release-signing key. Anything
+ * else is re-downloaded: a stale or truncated image that passed the
+ * bootloader's CRC by coincidence is exactly the failure mode that bricks a
+ * board, and an image nobody can prove the publisher made is never flashed.
+ * After a successful fetch, older images of the same device class are pruned.
+ *
+ * Throws SignatureError (logged) when the image is not authentic; nothing of
+ * it stays in the cache.
  */
 export async function ensureImage(
   candidate: ReleaseCandidate,
@@ -512,14 +570,21 @@ export async function ensureImage(
 ): Promise<string> {
   await fs.promises.mkdir(opts.cacheDir, { recursive: true });
   const cachePath = path.join(opts.cacheDir, cacheFileName(candidate));
+  const sigPath = `${cachePath}${SIGNATURE_SUFFIX}`;
   const digest = candidate.digest;
+  const label = `${candidate.assetName} (${candidate.tag})`;
+  const unsigned = unsignedPermitted(candidate, opts);
 
   if (await imageIsIntact(cachePath, candidate.assetSizeBytes, digest)) {
-    await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
-    return cachePath;
+    if (unsigned || (await cachedSignatureVerifies(cachePath, sigPath, opts, label))) {
+      if (unsigned) noteUnsigned(candidate, opts);
+      await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
+      return cachePath;
+    }
   }
 
   await fs.promises.rm(cachePath, { force: true });
+  await fs.promises.rm(sigPath, { force: true });
   let written: number;
   if (candidate.assetUrl.startsWith("file://")) {
     // `dir` provider: copied through a .part file like a download, so a
@@ -539,6 +604,7 @@ export async function ensureImage(
 
   const refuse = async (why: string): Promise<never> => {
     await fs.promises.rm(cachePath, { force: true });
+    await fs.promises.rm(sigPath, { force: true });
     throw new Error(why);
   };
   if (candidate.assetSizeBytes > 0 && written !== candidate.assetSizeBytes) {
@@ -562,8 +628,94 @@ export async function ensureImage(
     );
   }
 
+  if (unsigned) {
+    noteUnsigned(candidate, opts);
+  } else {
+    try {
+      await fetchSignature(candidate, sigPath, opts, label);
+      assertSigned(await fs.promises.readFile(cachePath), sigPath, trustedKeysFor(opts), label);
+    } catch (e) {
+      await fs.promises.rm(cachePath, { force: true });
+      await fs.promises.rm(sigPath, { force: true });
+      const err = e instanceof SignatureError ? e : new SignatureError(`${label}: ${(e as Error).message}`);
+      opts.log?.error("firmware image refused: signature verification failed", {
+        asset: candidate.assetName,
+        tag: candidate.tag,
+        kind: candidate.kind,
+        error: err.message,
+      });
+      throw err;
+    }
+  }
+
   await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
   return cachePath;
+}
+
+/** Downloads (or copies) the candidate's detached signature to `sigPath`. */
+async function fetchSignature(
+  candidate: ReleaseCandidate,
+  sigPath: string,
+  opts: CatalogOptions,
+  label: string
+): Promise<void> {
+  const url = candidate.signatureUrl;
+  if (!url) {
+    throw new SignatureError(
+      `${label}: release publishes no ${candidate.assetName}${SIGNATURE_SUFFIX} — refusing to flash an unsigned image (fail closed)`
+    );
+  }
+  let body: Buffer;
+  try {
+    if (url.startsWith("file://")) {
+      body = await fs.promises.readFile(url.slice("file://".length));
+    } else {
+      body = await httpGetBuffer(url, {
+        token: opts.token,
+        accept: "application/octet-stream",
+        timeoutMs: 30_000,
+      });
+    }
+  } catch (e) {
+    throw new SignatureError(
+      `${label}: cannot download its signature: ${e instanceof Error ? e.message : String(e)} — refusing to flash`
+    );
+  }
+  if (body.length > MAX_SIGNATURE_BYTES) {
+    throw new SignatureError(`${label}: signature is ${body.length} B — not a signature, refusing to flash`);
+  }
+  await fs.promises.writeFile(sigPath, body);
+}
+
+/** True when a cached image's cached signature verifies (it is then reused). */
+async function cachedSignatureVerifies(
+  cachePath: string,
+  sigPath: string,
+  opts: CatalogOptions,
+  label: string
+): Promise<boolean> {
+  try {
+    assertSigned(await fs.promises.readFile(cachePath), sigPath, trustedKeysFor(opts), label);
+    return true;
+  } catch (e) {
+    opts.warnings.push(
+      `cached ${label} not reused: ${e instanceof Error ? e.message : String(e)} — fetching it again`
+    );
+    return false;
+  }
+}
+
+/** Logs every use of the dev-only unsigned override. */
+function noteUnsigned(candidate: ReleaseCandidate, opts: CatalogOptions): void {
+  const msg =
+    `${candidate.assetName} (${candidate.tag}) from a local dir source is used WITHOUT signature ` +
+    `verification (dev-only override STATION_CLI_ALLOW_UNSIGNED_FIRMWARE)`;
+  opts.warnings.push(msg);
+  opts.log?.warn("unsigned firmware image allowed by dev-only override", {
+    asset: candidate.assetName,
+    tag: candidate.tag,
+    kind: candidate.kind,
+  });
 }
 
 /**
@@ -585,7 +737,9 @@ export async function pruneCache(
   const removed: string[] = [];
   try {
     const entries = await fs.promises.readdir(cacheDir);
-    const mine = entries.filter((n) => n.startsWith(`${kind}-`) && !n.endsWith(".part"));
+    const mine = entries.filter(
+      (n) => n.startsWith(`${kind}-`) && !n.endsWith(".part") && !n.endsWith(SIGNATURE_SUFFIX)
+    );
     const withTimes = await Promise.all(
       mine.map(async (n) => {
         const p = path.join(cacheDir, n);
@@ -599,6 +753,7 @@ export async function pruneCache(
     // One slot of the budget is always the protected image.
     for (const e of others.slice(Math.max(0, Math.max(1, keep) - 1))) {
       await fs.promises.rm(e.p, { force: true });
+      await fs.promises.rm(`${e.p}${SIGNATURE_SUFFIX}`, { force: true });
       removed.push(e.p);
     }
   } catch {

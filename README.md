@@ -123,6 +123,12 @@ echo '{"credentials":{"github":{"token":"'"$TOKEN"'"}}}' \
 
 ### Safety
 
+- **Signed images only (EN 18031-1 SUM-2).** Every image must carry its
+  detached release signature `<asset>.sig` and verify against the pinned
+  release-signing key before it is cached, and again on the exact bytes about
+  to be streamed. A missing, bad or wrong-key signature, or no usable key,
+  refuses the image (stage `SIGNATURE`, logged) and the device is never
+  touched. See [Release signing](#release-signing).
 - **Interface boards before powerbanks.** The station decodes powerbank
   responses by strict payload-length equality, so a pack must never run ahead
   of its board. If a board's own update fails, its packs are not attempted
@@ -447,6 +453,47 @@ drops the evidence recorded against the old ones, so stations would stop
 updating to it until the nightly contract runs re-test it. To replace a dev
 release on purpose, run *Build and Release* on `development` with
 `force_republish`.
+
+## Release signing
+
+EN 18031-1 SUM-2: station-cli only flashes firmware it can prove the publisher
+built, and the binaries it is itself shipped as are signed the same way.
+
+- **Format.** Ed25519, detached: `<asset>.sig` next to every release asset,
+  the 64 raw bytes `openssl pkeyutl -sign -rawin` writes. The same format and
+  key are used by the installer (`amperry-verify`), the kiosk and the firmware
+  repositories.
+- **Private key.** Only in the GitHub Actions secret `RELEASE_SIGNING_KEY`
+  (PEM). The release job signs the four executables and `metadata.json` with
+  `scripts/release-signing.js sign` and uploads the `.sig` files. It fails
+  before publishing when the secret is missing, when `keys/release-signing.pub`
+  is still the placeholder, or when the secret is not the private half of that
+  pinned key. The key is never printed or written to disk.
+- **Public key.** `keys/release-signing.pub`, packed into the executable
+  (`pkg.assets`). `firmware.releaseSigningKey` (or
+  `STATION_CLI_RELEASE_SIGNING_KEY`) adds the installer's pinned copy,
+  `/usr/local/share/amperry-kiosk-local/keys/release-signing.pub`; every
+  valid Ed25519 key in either file is trusted, which lets a rotation ship the
+  new key before signing with it. A file holding the
+  `AMPERRY-PLACEHOLDER-KEY` marker counts as no key.
+- **The repository holds a PLACEHOLDER.** The owner generates the real pair
+  (installer repository, `scripts/release-signing/generate-keypair.sh`),
+  replaces `keys/release-signing.pub` with the public PEM and sets the
+  secret. Until then the release job refuses to publish.
+- **Rollout order.** Key and secret in every repository → firmware releases
+  signed, and the releases compatibility.json still allows back-filled with
+  `.sig` assets (installer `scripts/release-signing/sign-existing-releases.sh`)
+  → only then release a station-cli that verifies. A station-cli with a real
+  key meeting an unsigned firmware release refuses it (stage `SIGNATURE`): the
+  board keeps the firmware it runs, the device is not quarantined, and the
+  next run picks up the release once it is signed.
+- **Bench builds.** A `dir` source image with no `.sig` is accepted only with
+  `STATION_CLI_ALLOW_UNSIGNED_FIRMWARE=1`; the manual `firmware-update` /
+  `pb-firmware-update` need `--allow-unsigned`. Both are logged on every use
+  and never apply to a GitHub release. A `.sig` that is present is always
+  verified.
+- **Tests** generate throwaway key pairs at run time
+  (`tests/helpers/signing.js`); no private key is ever committed.
 
 ## Documentation
 

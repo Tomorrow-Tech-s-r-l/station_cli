@@ -267,6 +267,7 @@ async function runOnce(program: Command, opts: FwuOptions, phase: Phase): Promis
     compatCacheFile: compatCacheFile(fw),
     cacheDir: fw.cacheDir,
     cacheKeepPerKind: fw.cacheKeepPerKind,
+    releaseSigningKey: fw.releaseSigningKey,
     stateFile: fw.stateFile,
     apply: phase.apply,
     dryRun: opts.dryRun === true,

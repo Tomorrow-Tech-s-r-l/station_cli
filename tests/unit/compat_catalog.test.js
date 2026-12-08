@@ -218,3 +218,28 @@ test("installed set: one entry per distinct version, bootloader-only devices lef
     ]
   );
 });
+
+// SUM-2: the detached signature published next to the image travels with the
+// candidate, so ensureImage can verify it; a release without one is still
+// selected (and then refused, loudly) rather than silently skipped for an
+// older release.
+test("catalog: the candidate carries the URL of its image's .sig asset, or null", async () => {
+  const signed = boards.map((r, i) => ({
+    ...r,
+    assets: [
+      ...r.assets,
+      ...r.assets
+        .filter((a) => /-firmware-/.test(a.name))
+        .map((a) => ({ name: `${a.name}.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 })),
+    ],
+  }));
+  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c = await selectGithubCandidate("interface", SOURCES.interface, signed, o);
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.match(c.signatureUrl, /^https:\/\/api\.github\.com\/assets\/sig\d+$/);
+
+  const o2 = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const unsigned = await selectGithubCandidate("interface", SOURCES.interface, boards, o2);
+  assert.equal(unsigned.tag, c.tag, "selection is unchanged by a missing signature");
+  assert.equal(unsigned.signatureUrl, null);
+});

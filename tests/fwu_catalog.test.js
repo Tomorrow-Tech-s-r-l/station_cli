@@ -97,6 +97,7 @@ test("pruning keeps the newest images per class and never the one just resolved"
 // ---------------------------------------------------------------------------
 
 const { ensureImage } = require("../dist/S1TTXX/fwu/catalog");
+const { testSigner } = require("./helpers/signing");
 
 function localReleases(layout) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "fwu-dir-"));
@@ -165,7 +166,9 @@ test("dir: the merged/bootloader floor and the CLI floor still apply", async () 
 
 test("dir: the image is copied into the cache and reused when intact", async () => {
   const root = localReleases({ "v3.2.0/S1TTXX-firmware-3.2.0.bin": Buffer.from([1, 2, 3, 4]) });
-  const o = dirOpts(root);
+  const signer = testSigner();
+  signer.signFile(path.join(root, "v3.2.0/S1TTXX-firmware-3.2.0.bin"));
+  const o = dirOpts(root, { releaseSigningKey: signer.pubFile });
   const c = await resolveCandidate("interface", o);
   const p1 = await ensureImage(c, o);
   assert.deepEqual([...fs.readFileSync(p1)], [1, 2, 3, 4]);

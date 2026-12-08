@@ -9,6 +9,7 @@
   },
   "files": [
     "dist/**/*",
+    "keys/**/*",
     "README.md",
     "SECURITY.md"
   ],
@@ -23,6 +24,7 @@
     "assets": [
       "dist/**/*",
       "bundle/**/*",
+      "keys/**/*",
       "node_modules/@serialport/bindings-cpp/build/**/*",
       "node_modules/@serialport/bindings-cpp/prebuilds/**/*"
     ],

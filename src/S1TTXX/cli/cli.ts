@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import { Command } from "commander";
 import {
   MAXIMUM_POWER_LEVEL,
@@ -78,6 +81,7 @@ import { FwuExitCommand } from "./commands/fwu_exit";
 import { PbFirmwareCommand } from "./commands/pb_firmware";
 import { registerFwuCommands, withFirmwareLock } from "./commands/fwu_commands";
 import { resolveImageVersion } from "../fwu/image_version";
+import { manualImageVerifier } from "../fwu/manual_image";
 import {
   cliInputValidatorEnable,
   cliInputValidatorIndex,
@@ -100,6 +104,7 @@ interface CommandOptions {
   appVersion?: string;
   verbose?: boolean;
   interChunkDelay?: string;
+  allowUnsigned?: boolean;
 }
 
 /**
@@ -1544,6 +1549,11 @@ export function registerS1TTXXCommands(program: Command): void {
       "Extra wait between consecutive PB_FWU_DATA chunks. The station inserts ~50 ms after every command on its own — this knob is for situations where that's not enough breathing room for the BL's half-duplex direction-switch to settle. Default 0.",
       "0"
     )
+    .option(
+      "--allow-unsigned",
+      "DEV ONLY: flash an image that has no <image>.sig next to it (a bench/SWD build never published). Printed and logged every time. Without it the image must carry its release signature and verify against the release-signing key.",
+      false
+    )
     .action(
       async (
         options: CommandOptions & {
@@ -1551,6 +1561,7 @@ export function registerS1TTXXCommands(program: Command): void {
           appVersion?: string;
           verbose?: boolean;
           interChunkDelay?: string;
+          allowUnsigned?: boolean;
         }
       ) => {
         const startTime = Date.now();
@@ -1563,6 +1574,13 @@ export function registerS1TTXXCommands(program: Command): void {
           const imageVersion = resolveImageVersion(options.image, options.appVersion);
           const version = imageVersion.word;
           const interChunkDelayMs = parseInt(options.interChunkDelay ?? "0", 10);
+          // Refuse an unauthenticated image before the port is even opened;
+          // the session checks the streamed bytes again.
+          const verifyImage = await manualImageVerifier({
+            command: "pb-firmware-update",
+            allowUnsigned: options.allowUnsigned === true,
+          });
+          verifyImage(fs.readFileSync(path.resolve(options.image)), path.resolve(options.image));
 
           const port = await selectPort();
           const service = new SerialService(port);
@@ -1578,6 +1596,7 @@ export function registerS1TTXXCommands(program: Command): void {
               version,
               verbose: options.verbose === true,
               interChunkDelayMs,
+              verifyImage,
             })
           );
 
@@ -1819,6 +1838,11 @@ export function registerS1TTXXCommands(program: Command): void {
       "Extra wait between consecutive FWU_DATA chunks. The transport already inserts 50 ms after each frame; bump this for slow links. Default 0.",
       "0"
     )
+    .option(
+      "--allow-unsigned",
+      "DEV ONLY: flash an image that has no <image>.sig next to it (a bench/SWD build never published). Printed and logged every time. Without it the image must carry its release signature and verify against the release-signing key.",
+      false
+    )
     .action(async (options: CommandOptions) => {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
@@ -1829,6 +1853,13 @@ export function registerS1TTXXCommands(program: Command): void {
         const imageVersion = resolveImageVersion(options.image, options.appVersion);
         const version = imageVersion.word;
         const interChunkDelayMs = parseInt(options.interChunkDelay ?? "0", 10);
+        // Refuse an unauthenticated image before the port is even opened;
+        // the session checks the streamed bytes again.
+        const verifyImage = await manualImageVerifier({
+          command: "firmware-update",
+          allowUnsigned: options.allowUnsigned === true,
+        });
+        verifyImage(fs.readFileSync(path.resolve(options.image)), path.resolve(options.image));
 
         const port = await selectPort();
         const service = new SerialService(port);
@@ -1843,6 +1874,7 @@ export function registerS1TTXXCommands(program: Command): void {
             version,
             verbose: options.verbose === true,
             interChunkDelayMs,
+            verifyImage,
           })
         );
 

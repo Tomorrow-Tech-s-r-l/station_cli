@@ -35,6 +35,7 @@ const {
 const { ensureImage, selectGithubCandidate } = require("../dist/S1TTXX/fwu/catalog");
 const { parseCompatibility } = require("../dist/compat/compatibility");
 const { installedSet } = require("../dist/S1TTXX/fwu/engine");
+const { testSigner } = require("./helpers/signing");
 
 const CERT_DIR = process.env.FWU_TEST_CERT_DIR || path.join(os.tmpdir(), "fwu-test-cert");
 const haveCert =
@@ -72,6 +73,8 @@ function tmpDir() {
 
 const IMAGE = Buffer.from("APPLICATION IMAGE BODY, NOT A MERGED ONE".repeat(16));
 const IMAGE_SHA = crypto.createHash("sha256").update(IMAGE).digest("hex");
+const SIGNER = testSigner();
+const IMAGE_SIG = SIGNER.sign(IMAGE);
 
 const suite = { skip: !haveCert, ...(haveCert ? {} : { skip: "no test certificate generated" }) };
 
@@ -288,7 +291,7 @@ test("a verified image is cached and the second run does not re-download", suite
   const s = await startServer((req, res) => {
     hits++;
     res.writeHead(200);
-    res.end(IMAGE);
+    res.end(req.url === "/asset.sig" ? IMAGE_SIG : IMAGE);
   });
   try {
     const cacheDir = tmpDir();
@@ -302,6 +305,7 @@ test("a verified image is cached and the second run does not re-download", suite
       assetSizeBytes: IMAGE.length,
       minCliVersion: null,
       digest: `sha256:${IMAGE_SHA}`,
+      signatureUrl: `${s.origin}/asset.sig`,
     };
     const opts = {
       channel: "stable",
@@ -311,15 +315,16 @@ test("a verified image is cached and the second run does not re-download", suite
       cacheDir,
       cacheKeepPerKind: 2,
       warnings: [],
+      releaseSigningKey: SIGNER.pubFile,
     };
 
     const first = await ensureImage(candidate, opts);
     assert.deepEqual(fs.readFileSync(first), IMAGE);
-    assert.equal(hits, 1);
+    assert.equal(hits, 2, "the image and its signature");
 
     const second = await ensureImage(candidate, opts);
     assert.equal(second, first);
-    assert.equal(hits, 1, "a cached image must not be fetched again");
+    assert.equal(hits, 2, "a cached image (and its signature) must not be fetched again");
   } finally {
     await s.close();
   }
@@ -330,7 +335,7 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
   const s = await startServer((req, res) => {
     hits++;
     res.writeHead(200);
-    res.end(IMAGE);
+    res.end(req.url === "/asset.sig" ? IMAGE_SIG : IMAGE);
   });
   try {
     const cacheDir = tmpDir();
@@ -343,8 +348,18 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
       assetUrl: `${s.origin}/asset`,
       assetSizeBytes: IMAGE.length,
       minCliVersion: null,
+      signatureUrl: `${s.origin}/asset.sig`,
     };
-    const opts = { channel: "stable", sources: {}, token: null, cliVersion: [0, 4, 0], cacheDir, cacheKeepPerKind: 2, warnings: [] };
+    const opts = {
+      channel: "stable",
+      sources: {},
+      token: null,
+      cliVersion: [0, 4, 0],
+      cacheDir,
+      cacheKeepPerKind: 2,
+      warnings: [],
+      releaseSigningKey: SIGNER.pubFile,
+    };
 
     // Plant a stale, truncated file where the cache expects the image.
     const cachePath = path.join(
@@ -354,7 +369,7 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
     fs.writeFileSync(cachePath, Buffer.from("stale"));
 
     const resolved = await ensureImage(candidate, opts);
-    assert.equal(hits, 1);
+    assert.equal(hits, 2, "the image and its signature");
     assert.deepEqual(fs.readFileSync(resolved), IMAGE);
   } finally {
     await s.close();

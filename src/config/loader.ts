@@ -124,6 +124,8 @@ export function envLayer(env: NodeJS.ProcessEnv): Raw {
   if (cacheDir) firmware.cacheDir = cacheDir;
   if (stateFile) firmware.stateFile = stateFile;
   if (lockFile) firmware.lockFile = lockFile;
+  const signingKey = pick("STATION_CLI_RELEASE_SIGNING_KEY");
+  if (signingKey) firmware.releaseSigningKey = signingKey;
 
   const layer: Raw = {};
   if (Object.keys(firmware).length) layer.firmware = firmware;

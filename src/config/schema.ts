@@ -68,6 +68,12 @@ export interface FirmwareConfig {
   stateFile: string;
   /** Held for the whole of a flash. `null` derives `<dir of stateFile>/fwu.lock`. */
   lockFile: string | null;
+  /**
+   * PEM file with the release-signing public key (Ed25519) every image must be
+   * signed with. `null` uses only the key packed into this executable. Never
+   * an escape from verification: a missing or placeholder file just adds no key.
+   */
+  releaseSigningKey: string | null;
   sources: Partial<Record<FirmwareKind, FirmwareSourceConfig>>;
 }
 
@@ -131,6 +137,7 @@ export function defaultConfig(): StationCliConfig {
         "fwu-state.json"
       ),
       lockFile: null,
+      releaseSigningKey: null,
       sources: {},
     },
     compat: { ...DEFAULT_COMPAT_SOURCE },
@@ -179,6 +186,7 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
     "cacheKeepPerKind",
     "stateFile",
     "lockFile",
+    "releaseSigningKey",
     "sources",
   ],
   "firmware.sources": ["interface", "powerbank"],
@@ -270,6 +278,7 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
       str(f, "cacheDir", "firmware");
       str(f, "stateFile", "firmware");
       str(f, "lockFile", "firmware", true);
+      str(f, "releaseSigningKey", "firmware", true);
 
       if (f.sources !== undefined) {
         if (!isObject(f.sources)) {
@@ -411,6 +420,11 @@ export const CONFIG_JSON_SCHEMA = {
         cacheKeepPerKind: int(1, 100, "Cached images kept per device class."),
         stateFile: { type: "string", minLength: 1 },
         lockFile: { type: ["string", "null"], minLength: 1 },
+        releaseSigningKey: {
+          type: ["string", "null"],
+          minLength: 1,
+          description: "PEM file with the Ed25519 release-signing public key; null uses only the embedded key.",
+        },
         sources: {
           type: "object",
           additionalProperties: false,
