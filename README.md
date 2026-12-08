@@ -486,7 +486,20 @@ built, and the binaries it is itself shipped as are signed the same way.
   → only then release a station-cli that verifies. A station-cli with a real
   key meeting an unsigned firmware release refuses it (stage `SIGNATURE`): the
   board keeps the firmware it runs, the device is not quarantined, and the
-  next run picks up the release once it is signed.
+  next run picks up the release once it is signed. The signature is fetched
+  before the image, so a release without one costs no image download (metered
+  LTE). A newest release without a `.sig` is passed over, with a warning, for
+  the newest signed eligible one; only when none is signed is the unsigned
+  one offered, and refused, so the gap stays visible.
+- **Do not merge before the key exists.** With the placeholder key every
+  station-cli release (hotfixes included) stops at "Sign release assets".
+  Generate the key, commit the public half here and in the installer, and set
+  the secret (in a protected GitHub Environment, see the evidence file)
+  first.
+- **Packaged-key self-check.** `station-cli verify-signature [--sig f]
+  [--embedded-only] <file>` verifies a detached signature with the pinned key;
+  the release job runs it with `--embedded-only` on the packaged binary so a
+  binary that cannot load its own key is never published.
 - **Bench builds.** A `dir` source image with no `.sig` is accepted only with
   `STATION_CLI_ALLOW_UNSIGNED_FIRMWARE=1`; the manual `firmware-update` /
   `pb-firmware-update` need `--allow-unsigned`. Both are logged on every use
@@ -494,6 +507,10 @@ built, and the binaries it is itself shipped as are signed the same way.
   verified.
 - **Tests** generate throwaway key pairs at run time
   (`tests/helpers/signing.js`); no private key is ever committed.
+
+EN 18031-1 evidence, known limits (no version binding or anti-rollback yet,
+key custody hardening, the local maintenance overrides) and merge
+prerequisites: [docs/EN18031_STATION_CLI.md](docs/EN18031_STATION_CLI.md).
 
 ## Documentation
 
