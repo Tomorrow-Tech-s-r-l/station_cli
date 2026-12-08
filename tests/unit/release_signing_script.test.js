@@ -58,13 +58,25 @@ test("fails clearly when the RELEASE_SIGNING_KEY secret is missing", () => {
   assert.equal(fs.existsSync(`${file}.sig`), false);
 });
 
-test("refuses while the pinned key is the placeholder (the repository's own file)", () => {
+test("refuses while the pinned key is a placeholder (guard)", () => {
   const k = pair();
-  const { file } = setup();
-  const r = run(["sign", file], { RELEASE_SIGNING_KEY: k.privPem });
+  const { dir, file } = setup();
+  const pinned = path.join(dir, "placeholder.pub");
+  fs.writeFileSync(pinned, "# AMPERRY-PLACEHOLDER-KEY - DO NOT SHIP\n");
+  const r = run(["sign", "--pinned", pinned, file], { RELEASE_SIGNING_KEY: k.privPem });
   assert.equal(r.code, 1);
   assert.match(r.err, /PLACEHOLDER/);
-  assert.equal(run(["check-pinned"]).code, 1);
+  assert.equal(fs.existsSync(`${file}.sig`), false);
+  assert.equal(run(["check-pinned", "--pinned", pinned]).code, 1);
+});
+
+test("the repository's own pinned key passes check-pinned, and a secret that is not its private half is refused", () => {
+  assert.equal(run(["check-pinned"]).code, 0);
+  const { file } = setup();
+  const r = run(["sign", file], { RELEASE_SIGNING_KEY: pair().privPem });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not the private half of the key pinned/);
+  assert.equal(fs.existsSync(`${file}.sig`), false);
 });
 
 test("refuses a secret that is not the private half of the pinned key, without showing it", () => {

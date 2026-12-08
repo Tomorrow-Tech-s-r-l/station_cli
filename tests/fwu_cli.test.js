@@ -132,7 +132,7 @@ test("firmware-update / pb-firmware-update refuse an image without a valid signa
   fs.writeFileSync(image, Buffer.alloc(200, 7));
   const signer = testSigner();
 
-  // No .sig, placeholder key only: refused, never reaching the port.
+  // No .sig, packed fleet key only: refused, never reaching the port.
   let r = run(["firmware-update", "-b", "0", "--image", image]);
   assert.equal(r.code, 1);
   assert.match(r.json.error.message, /refusing to flash/);
@@ -201,12 +201,14 @@ test("verify-signature: verifies with the configured key; --embedded-only trusts
   assert.match(r.json.error.message, /does not verify/);
   signer.signFile(file);
 
-  // --embedded-only ignores the configured key: the packed key in this
-  // repository is the placeholder, so nothing verifies and the reason says so.
+  // --embedded-only ignores the configured key and trusts only the packed
+  // fleet key, whose private half this test does not have: the throwaway
+  // signature is refused, and the source is the packed key alone.
   r = run(["verify-signature", file, "--embedded-only"], { env });
   assert.equal(r.code, 1);
   assert.equal(r.json.embeddedOnly, true);
-  assert.deepEqual(r.json.keySources, []);
-  assert.match(r.json.keyProblems.join(";"), /placeholder/);
-  assert.match(r.json.error.message, /no release-signing public key available/);
+  assert.equal(r.json.keySources.length, 1);
+  assert.match(r.json.keySources[0], /keys[\\/]release-signing\.pub$/);
+  assert.ok(!r.json.keySources.includes(signer.pubFile));
+  assert.match(r.json.error.message, /does not verify/);
 });

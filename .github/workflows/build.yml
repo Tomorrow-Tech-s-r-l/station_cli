@@ -451,6 +451,21 @@ jobs:
           fi
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
+      # EN 18031-1 SUM-2: RELEASE_SIGNING_KEY is a plain REPOSITORY secret
+      # (no GitHub Environment). Checked first, so a release without it fails
+      # at once and by name, before anything is downloaded or published.
+      # Only its presence is tested; the value is never printed.
+      - name: Release signing secret present?
+        if: steps.publish.outputs.ok == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "${RELEASE_SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "::error::Repository secret RELEASE_SIGNING_KEY is not set (Settings > Secrets and variables > Actions > Repository secrets). Refusing to publish an unsigned release."
+            exit 1
+          fi
+          echo "RELEASE_SIGNING_KEY is set (value not shown)"
+
       - name: Download all artifacts
         if: steps.publish.outputs.ok == 'true'
         uses: actions/download-artifact@v4
