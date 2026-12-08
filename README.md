@@ -179,6 +179,13 @@ Every setting has a configuration key; the flags override it for one run.
 | `--dry-run` | Plan and download, but never flash. |
 | `--force` | Re-flash even when already up to date; overrides quarantine. Never downgrades (use `--allow-downgrade`). |
 | `--allow-downgrade` | Permit flashing an older release over a newer build. |
+
+**Rolling back (changed in 0.5.9).** Up to 0.5.8, `--force` also flashed an
+older release over a newer build. From 0.5.9 it only re-flashes the same
+version (and overrides quarantine); a rollback needs `--allow-downgrade`,
+which `amperryctl update` passes through unchanged:
+`sudo amperryctl update --firmware-only --allow-downgrade`. Without it the
+run skips the device as `NEWER_THAN_RELEASE` and leaves it untouched.
 | `--trace <id>` | Correlation id for this run's log records (default: generated). |
 | `--no-hints` | Keep stderr quiet. |
 
