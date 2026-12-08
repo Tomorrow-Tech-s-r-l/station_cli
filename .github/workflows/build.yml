@@ -638,6 +638,36 @@ jobs:
             station-cli-linux-arm64 station-cli-linux-x64 station-cli-macos-arm64 \
             station-cli-windows-x64.exe metadata.json
 
+      # SUM-2: the packaged binary must load the key packed into it
+      # (pkg snapshot, keys/release-signing.pub) and verify this release's own
+      # signatures with that key ALONE (--embedded-only: no configured key).
+      # The unit tests only cover the tsc dist/ layout; if pkg did not pack or
+      # cannot resolve the key, every station with no configured key would
+      # refuse every firmware image. Fail the release before anything is
+      # published. The x64 binary runs here; the arm64 one (what stations
+      # run, same pkg config) too when the runner can execute it.
+      - name: Check the packaged binaries verify with their embedded key
+        if: steps.publish.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          check() {
+            local bin="$1"; shift
+            for f in "$@"; do
+              if ! "./$bin" verify-signature --embedded-only "$f" > "$RUNNER_TEMP/verify.json"; then
+                cat "$RUNNER_TEMP/verify.json" || true
+                echo "::error::$bin cannot verify $f with its embedded release-signing key — refusing to release"
+                exit 1
+              fi
+            done
+            echo "$bin verifies with its embedded key: $*"
+          }
+          check station-cli-linux-x64 metadata.json station-cli-linux-arm64 station-cli-linux-x64
+          if ./station-cli-linux-arm64 capabilities --json > /dev/null 2>&1; then
+            check station-cli-linux-arm64 metadata.json station-cli-linux-arm64
+          else
+            echo "::notice::this runner cannot execute the arm64 binary; its embedded key is covered by the x64 check (same pkg assets)"
+          fi
+
       - name: Create Release
         if: steps.publish.outputs.ok == 'true'
         # v2: v1 runs on the retired node16 runtime.

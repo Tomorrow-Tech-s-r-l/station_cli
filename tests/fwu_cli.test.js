@@ -162,3 +162,51 @@ test("firmware-update / pb-firmware-update refuse an image without a valid signa
   assert.match(r.stderr, /WITHOUT signature verification/);
   assert.doesNotMatch(r.json.error.message, /signature|refusing to flash/);
 });
+
+// SUM-2: `verify-signature` checks a detached signature with the same code and
+// keys as the firmware path. `--embedded-only` trusts only the key packed into
+// the executable: the release job runs it on the packaged binary, so a binary
+// that cannot load its embedded key is never published.
+test("verify-signature: verifies with the configured key; --embedded-only trusts only the packed key", () => {
+  const { testSigner } = require("./helpers/signing");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-verify-"));
+  const file = path.join(dir, "metadata.json");
+  fs.writeFileSync(file, '{"tag":"v9.9.9"}\n');
+  const signer = testSigner();
+  const env = { STATION_CLI_RELEASE_SIGNING_KEY: signer.pubFile };
+
+  // No signature.
+  let r = run(["verify-signature", file], { env });
+  assert.equal(r.code, 1);
+  assert.equal(r.json.success, false);
+  assert.match(r.json.error.message, /missing/);
+
+  // Good signature with the configured key.
+  signer.signFile(file);
+  r = run(["verify-signature", file], { env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json.success, true);
+  assert.ok(r.json.keySources.includes(signer.pubFile));
+
+  // A signature in another place, via --sig.
+  const elsewhere = path.join(dir, "detached.bin");
+  fs.copyFileSync(`${file}.sig`, elsewhere);
+  r = run(["verify-signature", file, "--sig", elsewhere], { env });
+  assert.equal(r.code, 0);
+
+  // Tampered file.
+  fs.appendFileSync(file, " ");
+  r = run(["verify-signature", file], { env });
+  assert.equal(r.code, 1);
+  assert.match(r.json.error.message, /does not verify/);
+  signer.signFile(file);
+
+  // --embedded-only ignores the configured key: the packed key in this
+  // repository is the placeholder, so nothing verifies and the reason says so.
+  r = run(["verify-signature", file, "--embedded-only"], { env });
+  assert.equal(r.code, 1);
+  assert.equal(r.json.embeddedOnly, true);
+  assert.deepEqual(r.json.keySources, []);
+  assert.match(r.json.keyProblems.join(";"), /placeholder/);
+  assert.match(r.json.error.message, /no release-signing public key available/);
+});
