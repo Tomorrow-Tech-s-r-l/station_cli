@@ -123,6 +123,12 @@ echo '{"credentials":{"github":{"token":"'"$TOKEN"'"}}}' \
 
 ### Safety
 
+- **Signed images only (EN 18031-1 SUM-2).** Every image must carry its
+  detached release signature `<asset>.sig` and verify against the pinned
+  release-signing key before it is cached, and again on the exact bytes about
+  to be streamed. A missing, bad or wrong-key signature, or no usable key,
+  refuses the image (stage `SIGNATURE`, logged) and the device is never
+  touched. See [Release signing](#release-signing).
 - **Interface boards before powerbanks.** The station decodes powerbank
   responses by strict payload-length equality, so a pack must never run ahead
   of its board. If a board's own update fails, its packs are not attempted
@@ -171,8 +177,15 @@ Every setting has a configuration key; the flags override it for one run.
 | `--min-battery <percent>` | State-of-charge floor for powerbanks. |
 | `--max-targets <n>` / `--max-duration <s>` | Bound one run. |
 | `--dry-run` | Plan and download, but never flash. |
-| `--force` | Re-flash even when already up to date; overrides quarantine. |
+| `--force` | Re-flash even when already up to date; overrides quarantine. Never downgrades (use `--allow-downgrade`). |
 | `--allow-downgrade` | Permit flashing an older release over a newer build. |
+
+**Rolling back (changed in 0.5.9).** Up to 0.5.8, `--force` also flashed an
+older release over a newer build. From 0.5.9 it only re-flashes the same
+version (and overrides quarantine); a rollback needs `--allow-downgrade`,
+which `amperryctl update` passes through unchanged:
+`sudo amperryctl update --firmware-only --allow-downgrade`. Without it the
+run skips the device as `NEWER_THAN_RELEASE` and leaves it untouched.
 | `--trace <id>` | Correlation id for this run's log records (default: generated). |
 | `--no-hints` | Keep stderr quiet. |
 
@@ -447,6 +460,67 @@ drops the evidence recorded against the old ones, so stations would stop
 updating to it until the nightly contract runs re-test it. To replace a dev
 release on purpose, run *Build and Release* on `development` with
 `force_republish`.
+
+## Release signing
+
+EN 18031-1 SUM-2: station-cli only flashes firmware it can prove the publisher
+built, and the binaries it is itself shipped as are signed the same way.
+
+- **Format.** Ed25519, detached: `<asset>.sig` next to every release asset,
+  the 64 raw bytes `openssl pkeyutl -sign -rawin` writes. The same format and
+  key are used by the installer (`amperry-verify`), the kiosk and the firmware
+  repositories.
+- **Private key.** Only in the GitHub Actions **repository secret**
+  `RELEASE_SIGNING_KEY` (PEM; no GitHub Environment is required). The release
+  job signs the four executables and `metadata.json` with
+  `scripts/release-signing.js sign` and uploads the `.sig` files. It fails
+  before publishing, with a message naming the secret, when the secret is
+  missing, when `keys/release-signing.pub` is a placeholder, or when the
+  secret is not the private half of that pinned key. The key is never
+  printed or written to disk.
+- **Public key.** `keys/release-signing.pub` — the real fleet key, DER
+  SHA-256 `35fb5982bd54b2f300179fceb2d2840cf2e1922dcb16b4ce371c4416ce425ab5`
+  (asserted by `tests/unit/release_signing_key.test.js`) — packed into the
+  executable (`pkg.assets`). `firmware.releaseSigningKey` (or
+  `STATION_CLI_RELEASE_SIGNING_KEY`) adds the installer's pinned copy,
+  `/usr/local/share/amperry-kiosk-local/keys/release-signing.pub`; every
+  valid Ed25519 key in either file is trusted, which lets a rotation ship the
+  new key before signing with it. A file holding the
+  `AMPERRY-PLACEHOLDER-KEY` marker still counts as no key (guard).
+- **Selection (update-compatibility contract I6).** A firmware release
+  without its `<image>.sig` is skipped, with a warning naming it, for the
+  newest SIGNED eligible release. When none is signed nothing is offered:
+  every device keeps the firmware it runs (`NO_RELEASE`), the run exits 0,
+  and one line says `No eligible <component> release of <repo> is signed
+  (newest unsigned: <tag>) — keeping the firmware the devices run now`. An
+  older signed release is never flashed over a newer installed build
+  (`NEWER_THAN_RELEASE`; only `--allow-downgrade` rolls back, `--force` does
+  not). A `.sig` that is present but does not verify is refused as
+  `SIGNATURE` (run fails, device untouched, not quarantined): that is a
+  tampering or key problem, not a missing signature. The signature is fetched
+  before the image, so a refused release costs no image download (metered
+  LTE).
+- **Rollout order.** Secret set in each repository → firmware releases
+  signed, and the releases compatibility.json still allows back-filled with
+  `.sig` assets (installer `scripts/release-signing/sign-existing-releases.sh`)
+  → then release a station-cli that verifies. Releasing it earlier breaks
+  nothing (devices keep their firmware), but no firmware update happens
+  until a signed release exists.
+- **Packaged-key self-check.** `station-cli verify-signature [--sig f]
+  [--embedded-only] <file>` verifies a detached signature with the pinned key;
+  the release job runs it with `--embedded-only` on the packaged binary so a
+  binary that cannot load its own key is never published.
+- **Bench builds.** A `dir` source image with no `.sig` is accepted only with
+  `STATION_CLI_ALLOW_UNSIGNED_FIRMWARE=1`; the manual `firmware-update` /
+  `pb-firmware-update` need `--allow-unsigned`. Both are logged on every use
+  and never apply to a GitHub release. A `.sig` that is present is always
+  verified.
+- **Tests** generate throwaway key pairs at run time
+  (`tests/helpers/signing.js`); no private key is ever committed.
+
+EN 18031-1 evidence, known limits (no version binding or anti-rollback yet,
+key custody hardening, the local maintenance overrides) and merge
+prerequisites: [docs/EN18031_STATION_CLI.md](docs/EN18031_STATION_CLI.md).
 
 ## Documentation
 

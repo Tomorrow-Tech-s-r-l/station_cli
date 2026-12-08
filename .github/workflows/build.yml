@@ -308,6 +308,13 @@ jobs:
       - name: Firmware OTA e2e
         if: steps.token.outputs.ok == 'true'
         working-directory: station_emulator
+        # The harness feeds the CLI `dir` sources (images unpacked by
+        # fwu_ci_resolve.sh, without their .sig): the dev-only override lets
+        # those through, logged. It is never honoured for a `github` source,
+        # so the station path is unaffected; signature verification itself is
+        # covered by tests/fwu_signature.test.js.
+        env:
+          STATION_CLI_ALLOW_UNSIGNED_FIRMWARE: "1"
         run: |
           dart run tool/fwu_e2e.dart \
             --cli="$FWU_CLI" \
@@ -392,9 +399,97 @@ jobs:
       cli_tag: ${{ needs.build.outputs.release_tag }}
     secrets: inherit
 
+  # EN 18031-1 GEC-1: the software bill of materials and the known-vulnerability
+  # gate. The SBOM is npm's CycloneDX list of the RUNTIME packages exactly as
+  # package-lock.json pins them (`npm sbom --omit dev`), plus the Node.js
+  # runtime pkg embeds in every executable (scripts/sbom.js). osv-scanner
+  # checks the whole lockfile; scripts/vuln-gate.js fails the release only
+  # for a shipped runtime package with CVSS >= 7 or a CISA KEV entry, a fix
+  # available, and no valid VEX statement (security/vex.openvex.json). The
+  # SBOM goes to the release job, which signs it and publishes it as
+  # station-cli.cdx.json (+ .sig): a name no station selector matches.
+  # GitHub-hosted (public repo: free) and push-only, like every job here; it
+  # needs no secret.
+  vuln-scan:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OSV_SCANNER_VERSION: v2.7.1
+      # GitHub's digest of osv-scanner_linux_amd64 of that release.
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      # Same lockfile the build legs install with `npm ci`. No install
+      # scripts: only the tree (and pkg-fetch's Node version list) is needed.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: SBOM (CycloneDX, runtime only, with the embedded Node.js)
+        run: |
+          set -euo pipefail
+          node scripts/sbom.js build --out station-cli.cdx.json
+          echo "Embedded Node.js: $(node scripts/sbom.js node-runtime)"
+
+      - name: osv-scanner (package-lock.json)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL --retry 3 -o "$bin" \
+            "https://github.com/google/osv-scanner/releases/download/$OSV_SCANNER_VERSION/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $bin" | sha256sum -c -
+          chmod +x "$bin"
+          # Exit 0: nothing found; 1: findings (the gate below decides);
+          # anything else: the scan itself failed.
+          rc=0
+          "$bin" scan source --config osv-scanner.toml --lockfile package-lock.json \
+            --format json --output-file osv-report.json || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::error::osv-scanner failed (exit $rc)"; exit 1
+          fi
+
+      # Best effort: without the KEV catalogue the CVSS rule still applies
+      # (said in the report); without nodejs.org's index the embedded-runtime
+      # advisory check is skipped.
+      - name: Vulnerability gate
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o kev.json \
+            https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
+            || { echo "::warning::CISA KEV catalogue not downloaded"; rm -f kev.json; }
+          curl -fsSL --retry 3 -o node-index.json https://nodejs.org/dist/index.json \
+            || { echo "::warning::nodejs.org release index not downloaded"; rm -f node-index.json; }
+          rc=0
+          node scripts/vuln-gate.js --osv osv-report.json --sbom station-cli.cdx.json \
+            --vex security/vex.openvex.json --osv-config osv-scanner.toml \
+            --kev kev.json --node-index node-index.json > vuln-report.md || rc=$?
+          cat vuln-report.md | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::known-vulnerability gate failed (exit $rc) — see the job summary"
+            exit 1
+          fi
+
+      - name: Upload SBOM and scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: station-cli-sbom
+          path: |
+            station-cli.cdx.json
+            osv-report.json
+            vuln-report.md
+          if-no-files-found: warn
+          retention-days: 14
+
   # Never released past a red gate: every gate below is required.
   release:
-    needs: [build, fwu-e2e, fw-contract, gate]
+    needs: [build, fwu-e2e, fw-contract, gate, vuln-scan]
     runs-on: [self-hosted, Linux, X64]
     # Two development runs that both found dev-v<version> free would
     # otherwise publish it twice, the second replacing the first: the second
@@ -444,6 +539,21 @@ jobs:
           fi
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
+      # EN 18031-1 SUM-2: RELEASE_SIGNING_KEY is a plain REPOSITORY secret
+      # (no GitHub Environment). Checked first, so a release without it fails
+      # at once and by name, before anything is downloaded or published.
+      # Only its presence is tested; the value is never printed.
+      - name: Release signing secret present?
+        if: steps.publish.outputs.ok == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "${RELEASE_SIGNING_KEY//[[:space:]]/}" ]; then
+            echo "::error::Repository secret RELEASE_SIGNING_KEY is not set (Settings > Secrets and variables > Actions > Repository secrets). Refusing to publish an unsigned release."
+            exit 1
+          fi
+          echo "RELEASE_SIGNING_KEY is set (value not shown)"
+
       - name: Download all artifacts
         if: steps.publish.outputs.ok == 'true'
         uses: actions/download-artifact@v4
@@ -471,6 +581,10 @@ jobs:
           mv station-cli-linux-x64.tmp station-cli-linux-x64
           mv station-cli-macos-arm64.tmp station-cli-macos-arm64
           mv station-cli-windows-x64.exe.tmp station-cli-windows-x64.exe
+
+          # GEC-1: the SBOM from the vuln-scan job (signed and published below).
+          mv station-cli-sbom/station-cli.cdx.json ./station-cli.cdx.json
+          rm -rf station-cli-sbom
           
           # Make executables executable (not needed for Windows .exe)
           chmod +x station-cli-linux-arm64 station-cli-linux-x64 station-cli-macos-arm64
@@ -611,6 +725,56 @@ jobs:
             --capabilities "$W/capabilities.json" "${args[@]}" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --suite-ref "$GITHUB_SHA"
 
+      # EN 18031-1 SUM-2: every asset a station downloads and runs is signed
+      # with the release-signing key (Ed25519, GitHub secret
+      # RELEASE_SIGNING_KEY) and published with a detached `<asset>.sig`
+      # (64 raw bytes, the `openssl pkeyutl -sign -rawin` format) that the
+      # kiosk verifies before installing station-cli. Fails the release —
+      # before anything is published — when the secret is missing, when
+      # keys/release-signing.pub (packed into these binaries, used to verify
+      # firmware) is still the placeholder, or when the two do not match.
+      # The key reaches the script only through the environment: never
+      # echoed, never written to disk.
+      - name: Sign release assets
+        if: steps.publish.outputs.ok == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/release-signing.js sign \
+            station-cli-linux-arm64 station-cli-linux-x64 station-cli-macos-arm64 \
+            station-cli-windows-x64.exe metadata.json station-cli.cdx.json
+
+      # SUM-2: the packaged binary must load the key packed into it
+      # (pkg snapshot, keys/release-signing.pub) and verify this release's own
+      # signatures with that key ALONE (--embedded-only: no configured key).
+      # The unit tests only cover the tsc dist/ layout; if pkg did not pack or
+      # cannot resolve the key, every station with no configured key would
+      # refuse every firmware image. Fail the release before anything is
+      # published. The x64 binary runs here; the arm64 one (what stations
+      # run, same pkg config) too when the runner can execute it.
+      - name: Check the packaged binaries verify with their embedded key
+        if: steps.publish.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          check() {
+            local bin="$1"; shift
+            for f in "$@"; do
+              if ! "./$bin" verify-signature --embedded-only "$f" > "$RUNNER_TEMP/verify.json"; then
+                cat "$RUNNER_TEMP/verify.json" || true
+                echo "::error::$bin cannot verify $f with its embedded release-signing key — refusing to release"
+                exit 1
+              fi
+            done
+            echo "$bin verifies with its embedded key: $*"
+          }
+          check station-cli-linux-x64 metadata.json station-cli-linux-arm64 station-cli-linux-x64 station-cli.cdx.json
+          if ./station-cli-linux-arm64 capabilities --json > /dev/null 2>&1; then
+            check station-cli-linux-arm64 metadata.json station-cli-linux-arm64
+          else
+            echo "::notice::this runner cannot execute the arm64 binary; its embedded key is covered by the x64 check (same pkg assets)"
+          fi
+
       - name: Create Release
         if: steps.publish.outputs.ok == 'true'
         # v2: v1 runs on the retired node16 runtime.
@@ -636,6 +800,9 @@ jobs:
             ### Windows x64
             - [station-cli-windows-x64.exe](https://github.com/${{ github.repository }}/releases/download/${{ needs.build.outputs.is_development == 'true' && format('dev-v{0}', needs.build.outputs.version) || format('v{0}', needs.build.outputs.version) }}/station-cli-windows-x64.exe)
 
+            ### Software bill of materials (CycloneDX)
+            - [station-cli.cdx.json](https://github.com/${{ github.repository }}/releases/download/${{ needs.build.outputs.is_development == 'true' && format('dev-v{0}', needs.build.outputs.version) || format('v{0}', needs.build.outputs.version) }}/station-cli.cdx.json) — runtime npm packages and the embedded Node.js; signed (`station-cli.cdx.json.sig`)
+
             ## Tested with S1TTXX-firmware
 
             ${{ needs.fw-contract.outputs.report }}
@@ -643,10 +810,17 @@ jobs:
           prerelease: ${{ needs.build.outputs.is_development == 'true' }}
           files: |
             station-cli-linux-arm64
+            station-cli-linux-arm64.sig
             station-cli-linux-x64
+            station-cli-linux-x64.sig
             station-cli-macos-arm64
+            station-cli-macos-arm64.sig
             station-cli-windows-x64.exe
+            station-cli-windows-x64.exe.sig
             metadata.json
+            metadata.json.sig
+            station-cli.cdx.json
+            station-cli.cdx.json.sig
           tag_name: ${{ needs.build.outputs.is_development == 'true' && format('dev-v{0}', needs.build.outputs.version) || format('v{0}', needs.build.outputs.version) }}
           target_commitish: ${{ github.sha }}
 

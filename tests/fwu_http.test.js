@@ -35,6 +35,7 @@ const {
 const { ensureImage, selectGithubCandidate } = require("../dist/S1TTXX/fwu/catalog");
 const { parseCompatibility } = require("../dist/compat/compatibility");
 const { installedSet } = require("../dist/S1TTXX/fwu/engine");
+const { testSigner } = require("./helpers/signing");
 
 const CERT_DIR = process.env.FWU_TEST_CERT_DIR || path.join(os.tmpdir(), "fwu-test-cert");
 const haveCert =
@@ -72,6 +73,8 @@ function tmpDir() {
 
 const IMAGE = Buffer.from("APPLICATION IMAGE BODY, NOT A MERGED ONE".repeat(16));
 const IMAGE_SHA = crypto.createHash("sha256").update(IMAGE).digest("hex");
+const SIGNER = testSigner();
+const IMAGE_SIG = SIGNER.sign(IMAGE);
 
 const suite = { skip: !haveCert, ...(haveCert ? {} : { skip: "no test certificate generated" }) };
 
@@ -189,6 +192,11 @@ test("a failed download leaves nothing behind for a later run to flash", suite, 
 
 test("ensureImage rejects a body shorter than the size GitHub reported", suite, async () => {
   const s = await startServer((req, res) => {
+    // The signature is fetched first (and is fine): these are about the image.
+    if (req.url === "/asset.sig") {
+      res.writeHead(200);
+      return res.end(IMAGE_SIG);
+    }
     res.writeHead(200);
     res.end(IMAGE.subarray(0, 10)); // truncated transfer
   });
@@ -206,6 +214,7 @@ test("ensureImage rejects a body shorter than the size GitHub reported", suite, 
             assetUrl: `${s.origin}/asset`,
             assetSizeBytes: IMAGE.length,
             minCliVersion: null,
+            signatureUrl: `${s.origin}/asset.sig`,
           },
           { channel: "stable", sources: {}, token: null, cliVersion: [0, 4, 0], cacheDir, cacheKeepPerKind: 2, warnings: [] }
         ),
@@ -219,6 +228,11 @@ test("ensureImage rejects a body shorter than the size GitHub reported", suite, 
 
 test("ensureImage rejects an empty body", suite, async () => {
   const s = await startServer((req, res) => {
+    // The signature is fetched first (and is fine): these are about the image.
+    if (req.url === "/asset.sig") {
+      res.writeHead(200);
+      return res.end(IMAGE_SIG);
+    }
     res.writeHead(200);
     res.end();
   });
@@ -236,6 +250,7 @@ test("ensureImage rejects an empty body", suite, async () => {
             assetUrl: `${s.origin}/asset`,
             assetSizeBytes: 0,
             minCliVersion: null,
+            signatureUrl: `${s.origin}/asset.sig`,
           },
           { channel: "stable", sources: {}, token: null, cliVersion: [0, 4, 0], cacheDir, cacheKeepPerKind: 2, warnings: [] }
         ),
@@ -248,6 +263,11 @@ test("ensureImage rejects an empty body", suite, async () => {
 
 test("ensureImage rejects a body whose digest does not match", suite, async () => {
   const s = await startServer((req, res) => {
+    // The signature is fetched first (and is fine): these are about the image.
+    if (req.url === "/asset.sig") {
+      res.writeHead(200);
+      return res.end(IMAGE_SIG);
+    }
     res.writeHead(200);
     res.end(Buffer.from("A DIFFERENT IMAGE ENTIRELY"));
   });
@@ -262,6 +282,7 @@ test("ensureImage rejects a body whose digest does not match", suite, async () =
       assetUrl: `${s.origin}/asset`,
       assetSizeBytes: 0, // unknown size, so only the digest can catch this
       minCliVersion: null,
+      signatureUrl: `${s.origin}/asset.sig`,
       digest: `sha256:${IMAGE_SHA}`,
     };
     await assert.rejects(
@@ -288,7 +309,7 @@ test("a verified image is cached and the second run does not re-download", suite
   const s = await startServer((req, res) => {
     hits++;
     res.writeHead(200);
-    res.end(IMAGE);
+    res.end(req.url === "/asset.sig" ? IMAGE_SIG : IMAGE);
   });
   try {
     const cacheDir = tmpDir();
@@ -302,6 +323,7 @@ test("a verified image is cached and the second run does not re-download", suite
       assetSizeBytes: IMAGE.length,
       minCliVersion: null,
       digest: `sha256:${IMAGE_SHA}`,
+      signatureUrl: `${s.origin}/asset.sig`,
     };
     const opts = {
       channel: "stable",
@@ -311,15 +333,16 @@ test("a verified image is cached and the second run does not re-download", suite
       cacheDir,
       cacheKeepPerKind: 2,
       warnings: [],
+      releaseSigningKey: SIGNER.pubFile,
     };
 
     const first = await ensureImage(candidate, opts);
     assert.deepEqual(fs.readFileSync(first), IMAGE);
-    assert.equal(hits, 1);
+    assert.equal(hits, 2, "the image and its signature");
 
     const second = await ensureImage(candidate, opts);
     assert.equal(second, first);
-    assert.equal(hits, 1, "a cached image must not be fetched again");
+    assert.equal(hits, 2, "a cached image (and its signature) must not be fetched again");
   } finally {
     await s.close();
   }
@@ -330,7 +353,7 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
   const s = await startServer((req, res) => {
     hits++;
     res.writeHead(200);
-    res.end(IMAGE);
+    res.end(req.url === "/asset.sig" ? IMAGE_SIG : IMAGE);
   });
   try {
     const cacheDir = tmpDir();
@@ -343,8 +366,18 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
       assetUrl: `${s.origin}/asset`,
       assetSizeBytes: IMAGE.length,
       minCliVersion: null,
+      signatureUrl: `${s.origin}/asset.sig`,
     };
-    const opts = { channel: "stable", sources: {}, token: null, cliVersion: [0, 4, 0], cacheDir, cacheKeepPerKind: 2, warnings: [] };
+    const opts = {
+      channel: "stable",
+      sources: {},
+      token: null,
+      cliVersion: [0, 4, 0],
+      cacheDir,
+      cacheKeepPerKind: 2,
+      warnings: [],
+      releaseSigningKey: SIGNER.pubFile,
+    };
 
     // Plant a stale, truncated file where the cache expects the image.
     const cachePath = path.join(
@@ -354,12 +387,63 @@ test("a cached file of the wrong size is discarded and re-fetched", suite, async
     fs.writeFileSync(cachePath, Buffer.from("stale"));
 
     const resolved = await ensureImage(candidate, opts);
-    assert.equal(hits, 1);
+    assert.equal(hits, 2, "the image and its signature");
     assert.deepEqual(fs.readFileSync(resolved), IMAGE);
   } finally {
     await s.close();
   }
 });
+
+// SUM-2, metered LTE: a release with no .sig (or a .sig that cannot be
+// fetched) is refused BEFORE the image is downloaded. A SIGNATURE failure is
+// not quarantined, so without this every run would pull the full image again.
+for (const [name, sigUrl, expectHits] of [
+  ["publishes no .sig", () => null, []],
+  ["has a .sig that cannot be downloaded", (origin) => `${origin}/missing.sig`, ["/missing.sig"]],
+]) {
+  test(`a release that ${name} is refused without downloading the image`, suite, async () => {
+    const urls = [];
+    const s = await startServer((req, res) => {
+      urls.push(req.url);
+      if (req.url === "/asset") {
+        res.writeHead(200);
+        res.end(IMAGE);
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    });
+    try {
+      const cacheDir = tmpDir();
+      const candidate = {
+        kind: "interface",
+        tag: "v1.0.0",
+        version: [1, 0, 0],
+        prerelease: false,
+        assetName: "S1TTXX-firmware-1.0.0.bin",
+        assetUrl: `${s.origin}/asset`,
+        assetSizeBytes: IMAGE.length,
+        minCliVersion: null,
+        signatureUrl: sigUrl(s.origin),
+      };
+      const opts = {
+        channel: "stable",
+        sources: {},
+        token: null,
+        cliVersion: [0, 4, 0],
+        cacheDir,
+        cacheKeepPerKind: 2,
+        warnings: [],
+        releaseSigningKey: SIGNER.pubFile,
+      };
+      await assert.rejects(ensureImage(candidate, opts), (e) => e.code === "SIGNATURE");
+      assert.deepEqual(urls, expectHits, "the image itself is never requested");
+      assert.deepEqual(fs.readdirSync(cacheDir), [], "nothing is left in the cache");
+    } finally {
+      await s.close();
+    }
+  });
+}
 
 // A legacy release (published before the cutover) that nobody tested with
 // this CLI keeps the rule it shipped with: its metadata.json min_cli_version,
@@ -384,6 +468,7 @@ test("a legacy release never tested with this CLI is gated by its metadata.json 
       tag_name: tag,
       assets: [
         { name: `S1TTXX-firmware-${tag.slice(1)}.bin`, url: `${s.origin}/bin/${i}`, size: 100 },
+        { name: `S1TTXX-firmware-${tag.slice(1)}.bin.sig`, url: `${s.origin}/sig/${i}`, size: 64 },
         { name: "metadata.json", url: `${s.origin}/meta/${tag}` },
       ],
     }));

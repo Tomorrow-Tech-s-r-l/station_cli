@@ -112,6 +112,12 @@ export interface ReleaseCandidate {
   /** `sha256:<hex>` digest GitHub reports for the asset, when it reports one. */
   digest: string | null;
   /**
+   * Where the detached Ed25519 signature `<asset>.sig` is downloaded from (an
+   * API URL, or `file://` for a `dir` source). Null/absent: the release
+   * publishes none, and ensureImage refuses the image (fail closed).
+   */
+  signatureUrl?: string | null;
+  /**
    * The compatibility.json entry that made this release installable (GitHub
    * sources). Absent for a `dir` source, which uses the legacy metadata rule.
    */

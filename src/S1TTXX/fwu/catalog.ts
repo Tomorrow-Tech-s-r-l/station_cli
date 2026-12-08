@@ -17,6 +17,15 @@ import { FirmwareSourceConfig } from "../../config/schema";
 import { ComponentId, classifyTag, compareSemVer, parseSemVer } from "../../compat/semver";
 import { InstalledComponent, channelFloor, checkInstall, stationChannel } from "../../compat/compatibility";
 import { CompatLoad } from "../../compat/source";
+import { JsonlLog } from "../../utils/jsonl_log";
+import {
+  SIGNATURE_SUFFIX,
+  SignatureError,
+  TrustedKeys,
+  assertSigned,
+  loadTrustedKeys,
+  unsignedAllowed,
+} from "../../utils/release_signature";
 
 /**
  * Resolves which firmware build each device class *should* be running, from
@@ -74,8 +83,51 @@ const DEFAULT_ACCEPT: Record<TargetKind, string> = {
  * the CRC check passes, the header is stamped, and the device jumps into
  * garbage — bricked until someone attaches a programmer. A source's
  * `rejectPattern` can add to this floor; nothing can remove it.
+ *
+ * Also never an OTA image: a serial-trace debug build (`trace`, bench only),
+ * a software bill of materials (`sbom`, `.spdx…`, `.cdx…`, EN 18031-1 GEC-1)
+ * or a detached signature (`.sig`), whatever a permissive `assetPattern`
+ * would let through.
  */
-const REJECT_FLOOR = /(merged|bootloader)/i;
+const REJECT_FLOOR = /(merged|bootloader|trace|sbom|\.spdx(\.json)?$|\.cdx(\.json)?$|\.sig$)/i;
+
+/**
+ * The one application image of a release, from its asset names.
+ *
+ * Only names the rules accept are candidates. Of those, the canonical
+ * `<component>-firmware-<version>.bin` for the release's own version wins
+ * outright; otherwise a single remaining candidate is used. Several
+ * candidates and no canonical name is AMBIGUOUS: the release is skipped
+ * (never fatal) rather than flashing whichever happened to be listed first.
+ */
+export type ImagePick =
+  | { kind: "image"; name: string }
+  | { kind: "none" }
+  | { kind: "ambiguous"; names: string[] };
+
+export function pickImageAsset(
+  names: ReadonlyArray<string | undefined | null>,
+  rules: { accepts: (name: string) => boolean },
+  component: string,
+  version: Version | null
+): ImagePick {
+  const accepted = [...new Set(names.filter((n): n is string => !!n && rules.accepts(n)))];
+  if (accepted.length === 0) return { kind: "none" };
+  if (version) {
+    const canonical = `${component}-firmware-${formatVersion(version)}.bin`.toLowerCase();
+    const exact = accepted.filter((n) => n.toLowerCase() === canonical);
+    if (exact.length === 1) return { kind: "image", name: exact[0] };
+  }
+  if (accepted.length === 1) return { kind: "image", name: accepted[0] };
+  return { kind: "ambiguous", names: accepted.sort() };
+}
+
+function ambiguousLine(release: string, where: string, names: string[]): string {
+  return (
+    `Release ${release} of ${where} has several OTA images (${names.join(", ")}) and none is the ` +
+    `canonical name — skipping it rather than guess.`
+  );
+}
 
 /** Upper bound on an application image, as a sanity check before flashing. */
 const MAX_IMAGE_BYTES = 256 * 1024;
@@ -85,6 +137,9 @@ const MAX_RELEASE_PAGES = 5;
 
 /** Wall-clock ceiling on one image download, on top of the socket idle timeout. */
 const DOWNLOAD_DEADLINE_MS = 10 * 60 * 1000;
+
+/** Upper bound on a detached signature download (a raw Ed25519 one is 64 B). */
+const MAX_SIGNATURE_BYTES = 4 * 1024;
 
 interface GitHubAsset {
   name?: string;
@@ -138,6 +193,36 @@ export interface CatalogOptions {
    * they are and as this run leaves them) lists its releases once.
    */
   releaseCache?: Map<string, GitHubRelease[]>;
+  /**
+   * Configured release-signing public key file (`firmware.releaseSigningKey`).
+   * The key packed into the executable is always trusted as well.
+   */
+  releaseSigningKey?: string | null;
+  /** Keys already loaded for this run; loaded from `releaseSigningKey` when absent. */
+  trustedKeys?: TrustedKeys;
+  /** Where a refused image is logged. */
+  log?: JsonlLog;
+  /** Environment read for the dev-only unsigned override. Default process.env. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The trusted release-signing keys for a catalog run, loaded once. */
+export function trustedKeysFor(opts: CatalogOptions): TrustedKeys {
+  if (!opts.trustedKeys) opts.trustedKeys = loadTrustedKeys(opts.releaseSigningKey ?? null);
+  return opts.trustedKeys;
+}
+
+/**
+ * True when an image of this candidate may go unsigned: only a `dir` source
+ * (an unpublished bench build) that has no `.sig` next to it, and only with
+ * the dev-only override set. Never a GitHub release.
+ */
+export function unsignedPermitted(candidate: ReleaseCandidate, opts: CatalogOptions): boolean {
+  return (
+    candidate.assetUrl.startsWith("file://") &&
+    !candidate.signatureUrl &&
+    unsignedAllowed(opts.env ?? process.env)
+  );
 }
 
 /** The accept/reject pair actually applied for a source. */
@@ -269,9 +354,24 @@ export async function selectGithubCandidate(
     }
   };
 
+  // The newest eligible release passed over for having no signature, named
+  // in the "nothing signed" line below.
+  let newestUnsigned: string | null = null;
   for (const entry of eligible) {
     const tag = entry.classified.tag;
-    const asset = (entry.release.assets ?? []).find((a) => !!a.name && rules.accepts(a.name));
+    const assets = entry.release.assets ?? [];
+    const cv = entry.classified.version;
+    const pick = pickImageAsset(
+      assets.map((a) => a.name),
+      rules,
+      component,
+      [cv.major, cv.minor, cv.patch]
+    );
+    if (pick.kind === "ambiguous") {
+      skipped.push(ambiguousLine(tag, repo, pick.names));
+      continue;
+    }
+    const asset = pick.kind === "image" ? assets.find((a) => a.name === pick.name) : undefined;
     if (!asset || !asset.name) {
       skipped.push(`Release ${tag} of ${repo} has no asset matching ${rules.describe} — skipping.`);
       continue;
@@ -306,11 +406,18 @@ export async function selectGithubCandidate(
       );
       minCliVersion = cliFloor ? [cliFloor.major, cliFloor.minor, cliFloor.patch] : null;
     }
-    flushSkipped();
-    for (const note of verdict.notes) opts.warnings.push(`compatibility: ${note}`);
-
+    // The detached signature published with the image. A release without
+    // one is never installable, so it is SKIPPED like any other ineligible
+    // release (update-compatibility contract I6): the newest SIGNED eligible
+    // release is offered instead, and the unsigned one is named in a warning.
+    // When no eligible release is signed nothing is offered: every device
+    // keeps the firmware it runs (NO_RELEASE) and the run succeeds. An older
+    // signed release is never flashed over a newer installed build — the
+    // planner skips that device as NEWER_THAN_RELEASE.
+    const sigAsset = (entry.release.assets ?? []).find((a) => a.name === `${asset.name}${SIGNATURE_SUFFIX}`);
+    const signatureUrl = sigAsset?.url ?? sigAsset?.browser_download_url ?? null;
     const v = entry.classified.version;
-    return {
+    const candidate: ReleaseCandidate = {
       kind,
       tag,
       version: [v.major, v.minor, v.patch],
@@ -320,6 +427,7 @@ export async function selectGithubCandidate(
       assetSizeBytes: asset.size ?? 0,
       minCliVersion,
       digest: asset.digest ?? null,
+      signatureUrl,
       compat: {
         sequence: doc.sequence,
         origin: opts.compat?.origin ?? "none",
@@ -328,10 +436,33 @@ export async function selectGithubCandidate(
         untestedLegacy: verdict.untestedLegacy,
       },
     };
+    if (!signatureUrl) {
+      opts.warnings.push(
+        `Release ${tag} of ${repo} publishes no ${asset.name}${SIGNATURE_SUFFIX} — not installable ` +
+          `(SUM-2: unsigned firmware is never flashed); looking for an older signed release.`
+      );
+      if (!newestUnsigned) newestUnsigned = tag;
+      continue;
+    }
+    flushSkipped();
+    for (const note of verdict.notes) opts.warnings.push(`compatibility: ${note}`);
+    return candidate;
   }
 
   flushSkipped();
+  if (newestUnsigned) opts.warnings.push(noSignedReleaseLine(component, repo, newestUnsigned));
   return null;
+}
+
+/**
+ * The one line a run logs when every eligible release lacks a signature:
+ * nothing is offered, so the devices keep what they run and the run succeeds.
+ */
+function noSignedReleaseLine(component: string, where: string, newestUnsigned: string): string {
+  return (
+    `No eligible ${component} release of ${where} is signed (newest unsigned: ${newestUnsigned}) — ` +
+    `keeping the firmware the devices run now; they update once a release publishes its ${SIGNATURE_SUFFIX}.`
+  );
 }
 
 /**
@@ -368,15 +499,23 @@ async function resolveLocalCandidate(
     dir: string;
     asset: string;
   }
+  const component = COMPONENT_OF[kind];
   const found: LocalRelease[] = [];
+  // Flat files grouped by the version in their name: two images of one
+  // version are as ambiguous as two in one release folder.
+  const flat = new Map<string, { version: Version; names: string[] }>();
   for (const e of entries) {
     if (e.isDirectory()) {
       const dir = path.join(root, e.name);
       const files = await fs.promises.readdir(dir).catch(() => [] as string[]);
-      const asset = files.find((f) => rules.accepts(f));
       const version = parseVersion(versionStringFromTag(e.name));
       if (!version) continue;
-      if (!asset) {
+      const pick = pickImageAsset(files, rules, component, version);
+      if (pick.kind === "ambiguous") {
+        opts.warnings.push(ambiguousLine(e.name, root, pick.names));
+        continue;
+      }
+      if (pick.kind === "none") {
         opts.warnings.push(`Release ${e.name} in ${root} has no asset matching ${rules.describe} — skipping.`);
         continue;
       }
@@ -385,20 +524,38 @@ async function resolveLocalCandidate(
         version,
         prerelease: e.name.startsWith("dev-") || files.includes("PRERELEASE"),
         dir,
-        asset,
+        asset: pick.name,
       });
     } else if (e.isFile() && rules.accepts(e.name)) {
       const m = /(\d+\.\d+(?:\.\d+)?)/.exec(e.name);
       const version = m ? parseVersion(m[1]) : null;
       if (!version) continue;
-      found.push({ tag: `v${formatVersion(version)}`, version, prerelease: false, dir: root, asset: e.name });
+      const key = formatVersion(version);
+      const group = flat.get(key) ?? { version, names: [] };
+      group.names.push(e.name);
+      flat.set(key, group);
     }
+  }
+  for (const [key, group] of flat) {
+    const tag = `v${key}`;
+    const pick = pickImageAsset(group.names, rules, component, group.version);
+    if (pick.kind === "ambiguous") {
+      opts.warnings.push(ambiguousLine(tag, root, pick.names));
+      continue;
+    }
+    if (pick.kind === "none") continue;
+    found.push({ tag, version: group.version, prerelease: false, dir: root, asset: pick.name });
   }
 
   const eligible = found
     .filter((r) => (opts.channel === "stable" ? !r.prerelease : true))
     .sort((a, b) => compareVersions(b.version, a.version));
 
+  // As for a GitHub source: a release without its .sig is skipped for the
+  // newest signed one, unless the dev-only override lets unsigned bench
+  // builds through (then the newest wins, as before signing, and is logged).
+  const allowUnsigned = unsignedAllowed(opts.env ?? process.env);
+  let newestUnsigned: string | null = null;
   for (const r of eligible) {
     const minCliVersion = await readLocalMinCliVersion(r.dir, r.tag, opts);
     if (minCliVersion && !isAtLeast(opts.cliVersion, minCliVersion)) {
@@ -410,6 +567,19 @@ async function resolveLocalCandidate(
     }
     const file = path.join(r.dir, r.asset);
     const stat = await fs.promises.stat(file);
+    const sigFile = `${file}${SIGNATURE_SUFFIX}`;
+    const hasSig = await fs.promises
+      .stat(sigFile)
+      .then((st) => st.isFile())
+      .catch(() => false);
+    if (!hasSig && !allowUnsigned) {
+      opts.warnings.push(
+        `Release ${r.tag} in ${root} has no ${r.asset}${SIGNATURE_SUFFIX} — not installable ` +
+          `(SUM-2: unsigned firmware is never flashed); looking for an older signed release.`
+      );
+      if (!newestUnsigned) newestUnsigned = r.tag;
+      continue;
+    }
     return {
       kind,
       tag: r.tag,
@@ -420,8 +590,10 @@ async function resolveLocalCandidate(
       assetSizeBytes: stat.size,
       minCliVersion,
       digest: null,
+      signatureUrl: hasSig ? `file://${sigFile}` : null,
     };
   }
+  if (newestUnsigned) opts.warnings.push(noSignedReleaseLine(COMPONENT_OF[kind], root, newestUnsigned));
   return null;
 }
 
@@ -501,10 +673,15 @@ function cacheFileName(c: ReleaseCandidate): string {
  * Ensures the candidate's image is in the cache and returns its path.
  *
  * A cached file is reused only when its size — and digest, when GitHub
- * reports one — matches. Anything else is re-downloaded: a stale or truncated
- * image that passed the bootloader's CRC by coincidence is exactly the
- * failure mode that bricks a board. After a successful fetch, older images of
- * the same device class are pruned.
+ * reports one — matches, AND its detached signature (cached next to it as
+ * `<image>.sig`) verifies against the pinned release-signing key. Anything
+ * else is re-downloaded: a stale or truncated image that passed the
+ * bootloader's CRC by coincidence is exactly the failure mode that bricks a
+ * board, and an image nobody can prove the publisher made is never flashed.
+ * After a successful fetch, older images of the same device class are pruned.
+ *
+ * Throws SignatureError (logged) when the image is not authentic; nothing of
+ * it stays in the cache.
  */
 export async function ensureImage(
   candidate: ReleaseCandidate,
@@ -512,14 +689,48 @@ export async function ensureImage(
 ): Promise<string> {
   await fs.promises.mkdir(opts.cacheDir, { recursive: true });
   const cachePath = path.join(opts.cacheDir, cacheFileName(candidate));
+  const sigPath = `${cachePath}${SIGNATURE_SUFFIX}`;
   const digest = candidate.digest;
+  const label = `${candidate.assetName} (${candidate.tag})`;
+  const unsigned = unsignedPermitted(candidate, opts);
 
   if (await imageIsIntact(cachePath, candidate.assetSizeBytes, digest)) {
-    await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
-    return cachePath;
+    if (unsigned || (await cachedSignatureVerifies(cachePath, sigPath, opts, label))) {
+      if (unsigned) noteUnsigned(candidate, opts);
+      await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
+      return cachePath;
+    }
   }
 
   await fs.promises.rm(cachePath, { force: true });
+  await fs.promises.rm(sigPath, { force: true });
+
+  // Logs a refused image and leaves nothing of it in the cache.
+  const refuseSignature = async (e: unknown): Promise<never> => {
+    await fs.promises.rm(cachePath, { force: true });
+    await fs.promises.rm(sigPath, { force: true });
+    const err = e instanceof SignatureError ? e : new SignatureError(`${label}: ${(e as Error).message}`);
+    opts.log?.error("firmware image refused: signature verification failed", {
+      asset: candidate.assetName,
+      tag: candidate.tag,
+      kind: candidate.kind,
+      error: err.message,
+    });
+    throw err;
+  };
+
+  // The signature first: it is 64 bytes, the image may be megabytes. A
+  // release that publishes none (or whose .sig cannot be fetched) is refused
+  // before the image is downloaded, so a station on metered LTE does not pull
+  // a full image on every run only to throw it away.
+  if (!unsigned) {
+    try {
+      await fetchSignature(candidate, sigPath, opts, label);
+    } catch (e) {
+      await refuseSignature(e);
+    }
+  }
+
   let written: number;
   if (candidate.assetUrl.startsWith("file://")) {
     // `dir` provider: copied through a .part file like a download, so a
@@ -539,6 +750,7 @@ export async function ensureImage(
 
   const refuse = async (why: string): Promise<never> => {
     await fs.promises.rm(cachePath, { force: true });
+    await fs.promises.rm(sigPath, { force: true });
     throw new Error(why);
   };
   if (candidate.assetSizeBytes > 0 && written !== candidate.assetSizeBytes) {
@@ -562,8 +774,84 @@ export async function ensureImage(
     );
   }
 
+  if (unsigned) {
+    noteUnsigned(candidate, opts);
+  } else {
+    try {
+      assertSigned(await fs.promises.readFile(cachePath), sigPath, trustedKeysFor(opts), label);
+    } catch (e) {
+      await refuseSignature(e);
+    }
+  }
+
   await pruneCache(opts.cacheDir, candidate.kind, opts.cacheKeepPerKind, cachePath);
   return cachePath;
+}
+
+/** Downloads (or copies) the candidate's detached signature to `sigPath`. */
+async function fetchSignature(
+  candidate: ReleaseCandidate,
+  sigPath: string,
+  opts: CatalogOptions,
+  label: string
+): Promise<void> {
+  const url = candidate.signatureUrl;
+  if (!url) {
+    throw new SignatureError(
+      `${label}: release publishes no ${candidate.assetName}${SIGNATURE_SUFFIX} — refusing to flash an unsigned image (fail closed)`
+    );
+  }
+  let body: Buffer;
+  try {
+    if (url.startsWith("file://")) {
+      body = await fs.promises.readFile(url.slice("file://".length));
+    } else {
+      body = await httpGetBuffer(url, {
+        token: opts.token,
+        accept: "application/octet-stream",
+        timeoutMs: 30_000,
+      });
+    }
+  } catch (e) {
+    throw new SignatureError(
+      `${label}: cannot download its signature: ${e instanceof Error ? e.message : String(e)} — refusing to flash`
+    );
+  }
+  if (body.length > MAX_SIGNATURE_BYTES) {
+    throw new SignatureError(`${label}: signature is ${body.length} B — not a signature, refusing to flash`);
+  }
+  await fs.promises.writeFile(sigPath, body);
+}
+
+/** True when a cached image's cached signature verifies (it is then reused). */
+async function cachedSignatureVerifies(
+  cachePath: string,
+  sigPath: string,
+  opts: CatalogOptions,
+  label: string
+): Promise<boolean> {
+  try {
+    assertSigned(await fs.promises.readFile(cachePath), sigPath, trustedKeysFor(opts), label);
+    return true;
+  } catch (e) {
+    opts.warnings.push(
+      `cached ${label} not reused: ${e instanceof Error ? e.message : String(e)} — fetching it again`
+    );
+    return false;
+  }
+}
+
+/** Logs every use of the dev-only unsigned override. */
+function noteUnsigned(candidate: ReleaseCandidate, opts: CatalogOptions): void {
+  const msg =
+    `${candidate.assetName} (${candidate.tag}) from a local dir source is used WITHOUT signature ` +
+    `verification (dev-only override STATION_CLI_ALLOW_UNSIGNED_FIRMWARE)`;
+  opts.warnings.push(msg);
+  opts.log?.warn("unsigned firmware image allowed by dev-only override", {
+    asset: candidate.assetName,
+    tag: candidate.tag,
+    kind: candidate.kind,
+  });
 }
 
 /**
@@ -585,7 +873,9 @@ export async function pruneCache(
   const removed: string[] = [];
   try {
     const entries = await fs.promises.readdir(cacheDir);
-    const mine = entries.filter((n) => n.startsWith(`${kind}-`) && !n.endsWith(".part"));
+    const mine = entries.filter(
+      (n) => n.startsWith(`${kind}-`) && !n.endsWith(".part") && !n.endsWith(SIGNATURE_SUFFIX)
+    );
     const withTimes = await Promise.all(
       mine.map(async (n) => {
         const p = path.join(cacheDir, n);
@@ -599,6 +889,7 @@ export async function pruneCache(
     // One slot of the budget is always the protected image.
     for (const e of others.slice(Math.max(0, Math.max(1, keep) - 1))) {
       await fs.promises.rm(e.p, { force: true });
+      await fs.promises.rm(`${e.p}${SIGNATURE_SUFFIX}`, { force: true });
       removed.push(e.p);
     }
   } catch {

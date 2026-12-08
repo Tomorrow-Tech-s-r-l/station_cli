@@ -1,0 +1,14 @@
+# Amperry release-signing public key (Ed25519, EN 18031-1 SUM-2).
+#
+# Public half of the GitHub Actions repository secret RELEASE_SIGNING_KEY.
+# Packed into every station-cli executable and used to verify firmware images
+# (`<asset>.sig`) before they are flashed. The same key is pinned by the
+# installer (/usr/local/share/amperry-kiosk-local/keys/release-signing.pub)
+# and by the kiosk.
+#
+# Fingerprint: SHA-256 of the DER (SubjectPublicKeyInfo) encoding =
+#   35fb5982bd54b2f300179fceb2d2840cf2e1922dcb16b4ce371c4416ce425ab5
+# (asserted by tests/unit/release_signing_key.test.js)
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAk0Mgg2S7dA5vSbbc0oN4+JYBLZ13dvxaMS4sMWyn02k=
+-----END PUBLIC KEY-----

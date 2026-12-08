@@ -78,6 +78,14 @@ export interface FwuSessionOptions {
    * zeros.
    */
   dataResendBackoffMs?: readonly number[];
+  /**
+   * Authenticity check of the exact bytes about to be streamed (EN 18031-1
+   * SUM-2): throws to refuse them, and the device is never touched. Every
+   * real caller passes one — the engine verifies the image's release
+   * signature, the manual `firmware-update` / `pb-firmware-update` commands
+   * too unless their dev-only `--allow-unsigned` is given.
+   */
+  verifyImage?: (image: Buffer, imagePath: string) => void;
 }
 
 export interface FwuSessionError {
@@ -135,6 +143,18 @@ export async function runFwuSession(
   };
   /** Best-effort teardown: leaves the slot in a known-invalid state. */
   const abort = () => wire.abort().catch(() => {});
+
+  // ------- Step -1: authenticity -------------------------------------
+  //
+  // Before any command reaches the device: the bytes read above are the bytes
+  // streamed below, so verifying them here leaves no window for a swapped file.
+  if (opts.verifyImage) {
+    try {
+      opts.verifyImage(image, imagePath);
+    } catch (e) {
+      return fail({ stage: "SIGNATURE", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
 
   // ------- Step 0: best-effort EXIT ----------------------------------
   //

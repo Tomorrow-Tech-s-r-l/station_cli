@@ -22,18 +22,26 @@ const SOURCES = {
   powerbank: { provider: "github", repo: "Tomorrow-Tech-s-r-l/P1TT2C-firmware" },
 };
 
-/** GitHub API shape from a fixture listing, one app image per release. */
+/**
+ * GitHub API shape from a fixture listing, one app image per release, each
+ * with its detached `<image>.sig` (signed era) — the decoy `.sig` listed
+ * FIRST, as the contract's selector tests require (K7/F2).
+ */
 function githubReleases(name, family) {
-  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => ({
-    tag_name: r.tagName,
-    draft: r.isDraft,
-    prerelease: r.isPrerelease,
-    assets: [
-      { name: `${family}-merged-${r.tagName.replace(/^(dev-)?v/, "")}.bin`, url: `https://api.github.com/assets/m${i}`, size: 9 },
-      { name: `${family}-firmware-${r.tagName.replace(/^(dev-)?v/, "")}.bin`, url: `https://api.github.com/assets/${i}`, size: 100 + i },
-      { name: "metadata.json", url: `https://api.github.com/assets/meta${i}`, size: 50 },
-    ],
-  }));
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => {
+    const v = r.tagName.replace(/^(dev-)?v/, "");
+    return {
+      tag_name: r.tagName,
+      draft: r.isDraft,
+      prerelease: r.isPrerelease,
+      assets: [
+        { name: `${family}-firmware-${v}.bin.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 },
+        { name: `${family}-merged-${v}.bin`, url: `https://api.github.com/assets/m${i}`, size: 9 },
+        { name: `${family}-firmware-${v}.bin`, url: `https://api.github.com/assets/${i}`, size: 100 + i },
+        { name: "metadata.json", url: `https://api.github.com/assets/meta${i}`, size: 50 },
+      ],
+    };
+  });
 }
 const boards = githubReleases("S1TTXX-firmware", "S1TTXX");
 const packs = githubReleases("P1TT2C-firmware", "P1TT2C");
@@ -141,6 +149,68 @@ test("catalog: drafts and tags outside the grammar are ignored", async () => {
   assert.equal((await selectGithubCandidate("interface", SOURCES.interface, [...extra, ...boards], o)).tag, "v3.0.3");
 });
 
+test("catalog: the canonical image wins over trace builds, SBOMs and decoys listed first", async () => {
+  const listing = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-trace.bin", url: "https://api.github.com/assets/trace", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3.spdx.json", url: "https://api.github.com/assets/spdx", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3.cdx.json", url: "https://api.github.com/assets/cdx", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-debug.bin", url: "https://api.github.com/assets/debug", size: 7 },
+            ...r.assets,
+          ],
+        }
+  );
+  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c = await selectGithubCandidate("interface", SOURCES.interface, listing, o);
+  assert.equal(c.tag, "v3.0.3");
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.match(c.signatureUrl, /sig/);
+});
+
+test("catalog: several OTA images and no canonical name skip that release, not the run", async () => {
+  const listing = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-a.bin", url: "https://api.github.com/assets/a", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-a.bin.sig", url: "https://api.github.com/assets/as", size: 64 },
+            { name: "S1TTXX-firmware-3.0.3-b.bin", url: "https://api.github.com/assets/b", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-b.bin.sig", url: "https://api.github.com/assets/bs", size: 64 },
+          ],
+        }
+  );
+  const o = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c = await selectGithubCandidate("interface", SOURCES.interface, listing, o);
+  assert.notEqual(c?.tag, "v3.0.3", "an ambiguous release is never offered");
+  assert.ok(
+    o.warnings.some((w) => /v3\.0\.3 .*several OTA images \(S1TTXX-firmware-3\.0\.3-a\.bin, S1TTXX-firmware-3\.0\.3-b\.bin\).*skipping/.test(w)),
+    o.warnings.join("\n")
+  );
+
+  // One non-canonical image alone is still used (older naming).
+  const single = boards.map((r) =>
+    r.tag_name !== "v3.0.3"
+      ? r
+      : {
+          ...r,
+          assets: [
+            { name: "S1TTXX-firmware-3.0.3-a.bin", url: "https://api.github.com/assets/a", size: 7 },
+            { name: "S1TTXX-firmware-3.0.3-a.bin.sig", url: "https://api.github.com/assets/as", size: 64 },
+          ],
+        }
+  );
+  const o2 = opts({ interfaces: [device("interface", "3.0.1")], powerbanks: [device("powerbank", "3.0.2")] });
+  const c2 = await selectGithubCandidate("interface", SOURCES.interface, single, o2);
+  assert.equal(c2.tag, "v3.0.3");
+  assert.equal(c2.assetName, "S1TTXX-firmware-3.0.3-a.bin");
+});
+
 // --- where compatibility.json comes from ---------------------------------------
 
 function tmp() {
@@ -217,4 +287,67 @@ test("installed set: one entry per distinct version, bootloader-only devices lef
       ["P1TT2C", "powerbank slot 1", ["v3.0.2"]],
     ]
   );
+});
+
+// SUM-2: the detached signature published next to the image travels with the
+// candidate, so ensureImage can verify it. A release without one is SKIPPED
+// (contract I6): the newest SIGNED eligible release is offered; when none is
+// signed nothing is offered, so the devices keep what they run and the run
+// succeeds (the planner never downgrades a newer installed build).
+const withSignatures = (releases, signedTags) =>
+  releases.map((r) => ({
+    ...r,
+    assets: r.assets.filter(
+      (a) => !a.name.endsWith(".sig") || signedTags === "all" || signedTags.includes(r.tag_name)
+    ),
+  }));
+const stableStation = () =>
+  // station-cli v0.3.1 accepts S1TTXX >= 3.0.1, and no pack is docked, so
+  // both v3.0.3 and v3.0.1 are eligible here.
+  opts({ cliVersion: [0, 3, 1], cliTag: "v0.3.1", interfaces: [device("interface", "3.0.0")] });
+
+test("catalog: the candidate carries the URL of its image's .sig asset", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, "all"), o);
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.match(c.signatureUrl, /^https:\/\/api\.github\.com\/assets\/sig\d+$/);
+  assert.ok(!o.warnings.some((w) => /publishes no|is signed/.test(w)), o.warnings.join("\n"));
+});
+
+test("catalog: a newest release without .sig is passed over for the newest signed one", async () => {
+  const all = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, "all"), stableStation());
+  const o = stableStation();
+  const signedOlder = withSignatures(
+    boards,
+    boards.map((r) => r.tag_name).filter((t) => t !== all.tag)
+  );
+  const c = await selectGithubCandidate("interface", SOURCES.interface, signedOlder, o);
+  assert.ok(c, "an older signed release is offered");
+  assert.equal(all.tag, "v3.0.3");
+  assert.equal(c.tag, "v3.0.1", "the newest signed one, never the unsigned newest");
+  assert.ok(c.signatureUrl, "the offered release is signed");
+  assert.ok(
+    o.warnings.some((w) => w.includes(`Release ${all.tag} `) && /publishes no .*\.sig/.test(w)),
+    o.warnings.join("\n")
+  );
+});
+
+test("catalog: with no signed eligible release nothing is offered, with one clear line", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, withSignatures(boards, []), o);
+  assert.equal(c, null, "an unsigned release is never offered");
+  assert.ok(
+    o.warnings.some((w) =>
+      /No eligible S1TTXX release .* is signed \(newest unsigned: v3\.0\.3\) — keeping the firmware the devices run now/.test(w)
+    ),
+    o.warnings.join("\n")
+  );
+});
+
+test("catalog: a .sig listed before the image is never taken for the image (K7/F2 decoy)", async () => {
+  const o = stableStation();
+  const c = await selectGithubCandidate("interface", SOURCES.interface, boards, o);
+  assert.equal(c.assetName, "S1TTXX-firmware-3.0.3.bin");
+  assert.equal(c.assetUrl, `https://api.github.com/assets/${boards.findIndex((r) => r.tag_name === "v3.0.3")}`);
+  assert.match(c.signatureUrl, /\/sig\d+$/);
 });

@@ -267,6 +267,7 @@ async function runOnce(program: Command, opts: FwuOptions, phase: Phase): Promis
     compatCacheFile: compatCacheFile(fw),
     cacheDir: fw.cacheDir,
     cacheKeepPerKind: fw.cacheKeepPerKind,
+    releaseSigningKey: fw.releaseSigningKey,
     stateFile: fw.stateFile,
     apply: phase.apply,
     dryRun: opts.dryRun === true,
@@ -383,7 +384,7 @@ function withPlanningOptions(cmd: Command): Command {
   return cmd
     .option("--min-battery <percent>", "Minimum powerbank state of charge to flash it")
     .option("--max-targets <n>", "Cap how many devices one run may touch (0 = no cap)")
-    .option("--force", "Re-flash even devices already on the target version; overrides quarantine", false)
+    .option("--force", "Re-flash even devices already on the target version; overrides quarantine (never downgrades)", false)
     .option("--allow-downgrade", "Permit flashing an older release over a newer installed build", false)
     .option("--max-failures <n>", "Consecutive failures on one version before a device is quarantined");
 }

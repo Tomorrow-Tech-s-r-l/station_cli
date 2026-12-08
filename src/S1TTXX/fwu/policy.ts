@@ -380,7 +380,11 @@ function evaluate(
     if (delta === 0 && !gates.force) {
       return skip("UP_TO_DATE", `already on ${formatVersion(candidate.version)}`);
     }
-    if (delta > 0 && !gates.allowDowngrade && !gates.force) {
+    // Never below the build a device runs, whatever selected the release
+    // (an older signed release offered because the newest is unsigned, a
+    // stale cache, a channel switch). Only the explicit --allow-downgrade
+    // rolls back; --force re-flashes the same version, it does not downgrade.
+    if (delta > 0 && !gates.allowDowngrade) {
       return skip(
         "NEWER_THAN_RELEASE",
         `installed ${formatVersion(installed.version)} is newer than ${candidate.tag}`
