@@ -84,7 +84,8 @@ test("sbom: the asset name matches no selector a station or installer uses (C3, 
 });
 
 test("build.yml signs and publishes the SBOM, after the binaries, and keeps every legacy asset", () => {
-  const wf = fs.readFileSync(path.join(ROOT, ".github", "workflows", "build.yml"), "utf8");
+  // Windows checkouts get CRLF line endings; the patterns below expect LF.
+  const wf = fs.readFileSync(path.join(ROOT, ".github", "workflows", "build.yml"), "utf8").replace(/\r\n/g, "\n");
   const files = /files: \|\n((?:\s{12}\S.*\n)+)/.exec(wf)[1].trim().split(/\s+/);
   for (const a of ["station-cli-linux-arm64", "station-cli-linux-arm64.sig", "metadata.json", "metadata.json.sig"]) {
     assert.ok(files.includes(a), `${a} still published`);
