@@ -449,7 +449,7 @@ jobs:
           # anything else: the scan itself failed.
           rc=0
           "$bin" scan source --config osv-scanner.toml --lockfile package-lock.json \
-            --format json --output osv-report.json || rc=$?
+            --format json --output-file osv-report.json || rc=$?
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
             echo "::error::osv-scanner failed (exit $rc)"; exit 1
           fi
