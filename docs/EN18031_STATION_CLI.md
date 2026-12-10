@@ -3,7 +3,8 @@
 This file covers station-cli's part of the EN 18031-1 work for the S1TT30
 station: how board and powerbank firmware is authenticated before it is
 flashed (SUM-2), how station-cli itself stays updated (SUM-3), its software
-bill of materials and known-vulnerability handling (GEC-1), and the limits
+bill of materials and known-vulnerability handling (GEC-1), its part in
+removing the fleet-wide GitHub token (CCK-3, release mirror), and the limits
 that remain. The installer repository
 (`amperry_kiosk_app_installer_cli`) holds the station-wide evidence
 (firewall, SSH switch, time service, installer verification), and the kiosk
@@ -199,6 +200,64 @@ station-cli release plus a compatibility.json entry, with no action on the
 station. The firmware it flashes is updated by the same automatic `fw-apply`
 run (SUM-2 table above). Operating-system packages are covered by the
 installer (`amperry-os-update`), not here.
+
+## CCK-3: release mirror (station-cli side of removing the fleet-wide GitHub token)
+
+**Status: prepared, not closed.** The self-assessment finding is that every
+station holds the same GitHub read token, which the installer writes to the
+station and hands to station-cli to read firmware releases and
+compatibility.json. This change does not remove that token. It gives
+station-cli a way to read the same releases without any credential, so the
+installer can stop writing the token once a mirror exists. Until a `mirror`
+is configured on stations the behaviour is exactly as before, and the finding
+stays open on any build that still receives the token.
+
+What changed here:
+
+| Item | Behaviour | Code |
+|---|---|---|
+| Optional `mirror` on `firmware.sources.<kind>` and on `compat` | A static HTTPS copy read first; `provider` and `repo` unchanged. Must be plain `https://` with no embedded credentials or query string | `src/config/schema.ts` (`mirrorUrlProblem`) |
+| Listing | `<mirror>/releases.json` goes through the unchanged selection (`selectGithubCandidate`); assets are fetched from the URLs it lists | `src/S1TTXX/fwu/catalog.ts` (`resolveCandidate`) |
+| compatibility.json | Mirror first, accepted only when it parses as valid; otherwise GitHub as before; sequence rule unchanged | `src/compat/source.ts` (`compatFetcher`) |
+| Fallback | Mirror unreadable and a token present: warn, use GitHub. No token: warn once, offer nothing from that source this run | `resolveCandidate` |
+| Token scope | The token is sent to `api.github.com` / `github.com` only (already so), and is not passed at all to a request that reads a mirror | `src/S1TTXX/fwu/http.ts` (`isGitHubApiHost`) |
+| Throttling | 429, 5xx and 403 with rate-limit headers are repeated at most twice, honouring `Retry-After` up to 30 s, inside the request deadline; a plain 401/403/404 is not repeated | `src/S1TTXX/fwu/http.ts` (`get`) |
+
+Security properties that do not depend on the mirror:
+
+- **Authenticity is unchanged.** An image is flashed only if its detached
+  signature verifies against the pinned release-signing key (SUM-2 above),
+  whichever host served it. The mirror listing is protected by TLS only, as
+  the GitHub listing is; a tampered or stale listing can withhold or reorder
+  signed releases but cannot make an unsigned or re-signed image installable.
+  The limits in "No version binding, no anti-rollback" apply to a mirror
+  exactly as they do to GitHub.
+- **No credential reaches the mirror.** Covered by an end-to-end test against
+  a local HTTPS server with a (fake) token configured.
+- **Old and new together.** A CLI that predates the key treats it as an
+  unknown key (a warning) and keeps using GitHub with the token. Every tagged
+  release that reads a configuration file (dev-v0.5.1 onwards) has this
+  warn-and-ignore rule; older releases read no configuration file.
+
+Evidence:
+
+- `tests/unit/compat_catalog.test.js` ("mirror: …", "compat mirror: …", run
+  by `npm test`): same candidate as the GitHub listing; no token handed to
+  the mirror request; fallback with and without a token for 404, unreachable
+  and not-a-listing; compat mirror first, fallback, stale copy, cache.
+- `tests/fwu_http.test.js` ("backoff: …", "mirror: …", run by
+  `npm run test:unit`): 429 then 200; plain 401/403/404 not repeated;
+  rate-limit 403 repeated; attempt, wait and deadline bounds; no
+  `Authorization` header on any request to the mirror; a mirror-served image
+  with a wrong signature is refused.
+- `tests/config.test.js` ("mirror: …"): https accepted; http, embedded
+  credentials, query strings and non-URLs rejected; published JSON Schema and
+  validator agree.
+
+Not covered here, and required before the finding can be closed: the mirror
+itself (bucket, publisher, what may be published), the installer writing
+`mirror` keys and no longer writing the token, and revoking the token once no
+fielded build needs it. Those are installer and owner steps.
 
 ## GEC-1: software bill of materials and known vulnerabilities
 
