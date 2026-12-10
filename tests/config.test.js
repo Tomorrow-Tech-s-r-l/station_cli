@@ -17,7 +17,11 @@ const {
   effectiveLockFile,
   CONFIG_JSON_SCHEMA,
   VALIDATOR_KNOWN_KEYS,
+  mirrorUrlProblem,
+  mirrorListingUrl,
+  compatMirrorUrl,
 } = require("../dist/config/schema");
+const { credentialHint } = require("../dist/config/cli");
 const { Secret } = require("../dist/config/secret");
 
 const CANARY = "ghp_CANARY_must_never_be_printed_0123456789";
@@ -211,6 +215,102 @@ test("the published schema and the validator know the same keys", () => {
   assert.deepEqual(props(s.logging), [...VALIDATOR_KNOWN_KEYS.logging].sort());
   assert.deepEqual(props(s.compat), [...VALIDATOR_KNOWN_KEYS.compat].sort());
   assert.deepEqual(props(s.credentials.properties.github), [...VALIDATOR_KNOWN_KEYS["credentials.github"]].sort());
+});
+
+// --- release mirror -------------------------------------------------------
+
+const MIRROR = "https://mirror.example.test/v1/firmware/S1TTXX";
+const ghSource = (mirror) => ({ provider: "github", repo: "a/b", mirror });
+
+test("mirror: an https URL is accepted for a firmware source and for compat", async () => {
+  const doc = {
+    firmware: { sources: { interface: ghSource(MIRROR), powerbank: ghSource(`${MIRROR}/`) } },
+    compat: { mirror: "https://mirror.example.test/v1/compat/compatibility.json" },
+  };
+  assert.deepEqual(validateRaw(doc), { errors: [], warnings: [] }, "known key: no typo warning either");
+
+  const r = await load({ configStdin: true, readStdin: async () => JSON.stringify(doc) });
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.warnings, []);
+  assert.equal(r.config.firmware.sources.interface.mirror, MIRROR);
+  assert.equal(r.config.firmware.sources.interface.repo, "a/b", "provider and repo stay as they were");
+  assert.equal(r.config.compat.mirror, doc.compat.mirror);
+  assert.equal(r.config.compat.repo, "Tomorrow-Tech-s-r-l/release-compatibility-cli", "the default repo is kept");
+});
+
+test("mirror: anything but a plain https URL is rejected", () => {
+  const bad = [
+    "http://mirror.example.test/v1/firmware/S1TTXX",
+    "ftp://mirror.example.test/x",
+    "file:///srv/mirror",
+    "mirror.example.test/v1",
+    "https://user:pw@mirror.example.test/v1",
+    "https://mirror.example.test/v1?key=abc",
+    "https://mirror.example.test/v1#frag",
+    " https://mirror.example.test/v1",
+    "",
+    42,
+    null,
+  ];
+  for (const value of bad) {
+    for (const [doc, where] of [
+      [{ firmware: { sources: { interface: ghSource(value) } } }, "firmware.sources.interface.mirror"],
+      [{ compat: { mirror: value } }, "compat.mirror"],
+    ]) {
+      const { errors } = validateRaw(doc);
+      assert.ok(
+        errors.some((e) => e.path === where && /https:\/\/ URL/.test(e.message)),
+        `${JSON.stringify(value)} should be refused at ${where}: ${JSON.stringify(errors)}`
+      );
+    }
+  }
+});
+
+test("mirror: the published schema's pattern agrees with the validator", () => {
+  const src = CONFIG_JSON_SCHEMA.properties.firmware.properties.sources.properties.interface.properties.mirror;
+  const compat = CONFIG_JSON_SCHEMA.properties.compat.properties.mirror;
+  assert.equal(src.pattern, compat.pattern);
+  const re = new RegExp(src.pattern);
+  for (const value of [MIRROR, `${MIRROR}/`, "https://mirror.example.test", "https://storage.example.test:8443/a/b.json"]) {
+    assert.equal(re.test(value), true, value);
+    assert.equal(mirrorUrlProblem(value), null, value);
+  }
+  for (const value of ["http://mirror.example.test/x", "https://u:p@mirror.example.test/x", "https://mirror.example.test/x?k=v", "https://mirror.example.test/x#f"]) {
+    assert.equal(re.test(value), false, value);
+    assert.notEqual(mirrorUrlProblem(value), null, value);
+  }
+});
+
+test("mirror: the listing and compat URLs are derived from the configured base", () => {
+  assert.equal(mirrorListingUrl(ghSource(MIRROR)), `${MIRROR}/releases.json`);
+  assert.equal(mirrorListingUrl(ghSource(`${MIRROR}//`)), `${MIRROR}/releases.json`);
+  assert.equal(mirrorListingUrl({ provider: "github", repo: "a/b" }), null);
+  const compat = { repo: "a/b", tag: "current", asset: "compatibility.json" };
+  assert.equal(compatMirrorUrl(compat), null);
+  assert.equal(compatMirrorUrl({ ...compat, mirror: "https://m.example.test/v1/compat/" }), "https://m.example.test/v1/compat/compatibility.json");
+  assert.equal(compatMirrorUrl({ ...compat, mirror: "https://m.example.test/v1/compat/c.json" }), "https://m.example.test/v1/compat/c.json");
+});
+
+test("mirror: the missing-credential hint is dropped when nothing needs GitHub, softened when something does", async () => {
+  const cfg = async (doc) => (await load({ configStdin: true, readStdin: async () => JSON.stringify(doc) })).config;
+  const compat = { mirror: "https://mirror.example.test/v1/compat" };
+
+  // As before the mirror key: the original hint.
+  assert.match(credentialHint(await cfg({})), /private firmware repositories will be unreadable/);
+  assert.match(
+    credentialHint(await cfg({ firmware: { sources: { interface: { provider: "github", repo: "a/b" } } } })),
+    /private firmware repositories will be unreadable/
+  );
+  // Everything mirrored: no credential needed, nothing to say.
+  assert.equal(
+    credentialHint(await cfg({ firmware: { sources: { interface: ghSource(MIRROR), powerbank: ghSource(MIRROR) } }, compat })),
+    null
+  );
+  // Partly mirrored: name what still reads GitHub.
+  const partial = credentialHint(await cfg({ firmware: { sources: { interface: ghSource(MIRROR), powerbank: { provider: "github", repo: "a/c" } } }, compat }));
+  assert.match(partial, /firmware\.sources\.powerbank has no mirror/);
+  assert.doesNotMatch(partial, /firmware\.sources\.interface/);
+  assert.match(credentialHint(await cfg({ firmware: { sources: { interface: ghSource(MIRROR) } } })), /compat has no mirror/);
 });
 
 // --- secrets --------------------------------------------------------------

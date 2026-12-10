@@ -3,14 +3,16 @@ import * as path from "node:path";
 
 import { httpGetBuffer, httpGetJson, HttpError } from "../S1TTXX/fwu/http";
 import { Secret } from "../config/secret";
-import { CompatSourceConfig } from "../config/schema";
+import { CompatSourceConfig, compatMirrorUrl } from "../config/schema";
 import { CompatibilityDoc, parseCompatibility } from "./compatibility";
 
 /**
  * Where compatibility.json comes from, in order (rule 4 of the consumer rule):
  *
- *   1. the published file — `compat.asset` of release `compat.tag` in
- *      `compat.repo`, read with credentials.github.token;
+ *   1. the published file — from `compat.mirror` when one is configured (a
+ *      static copy, read without any credential), else or failing that
+ *      `compat.asset` of release `compat.tag` in `compat.repo`, read with
+ *      credentials.github.token;
  *   2. the on-disk cache of the last good copy;
  *   3. the copy bundled into this binary by CI at build time;
  *   4. nothing — and then no firmware is installed from GitHub (fail closed).
@@ -33,8 +35,20 @@ export interface CompatLoad {
   error: string | null;
 }
 
+/** What a fetcher reports back besides the bytes. */
+export interface CompatFetchContext {
+  /** Non-fatal problems (an unusable mirror), appended in place. */
+  warnings: string[];
+  /** Set by the fetcher to where the bytes came from, when not the GitHub release. */
+  location?: string;
+}
+
 /** Fetches the raw bytes of the published file. Injected in tests. */
-export type CompatFetcher = (source: CompatSourceConfig, token: Secret | null) => Promise<Buffer>;
+export type CompatFetcher = (
+  source: CompatSourceConfig,
+  token: Secret | null,
+  context?: CompatFetchContext
+) => Promise<Buffer>;
 
 export interface CompatLoadOptions {
   source: CompatSourceConfig;
@@ -51,22 +65,64 @@ interface GitHubReleaseAssets {
   assets?: Array<{ name?: string; url?: string; browser_download_url?: string }>;
 }
 
-/** The GitHub implementation: release by tag, then its asset through the API URL. */
-export const githubCompatFetcher: CompatFetcher = async (source, token) => {
-  const release = await httpGetJson<GitHubReleaseAssets>(
+/** Injected in tests in place of the HTTPS helpers. */
+export interface CompatHttp {
+  getJson: typeof httpGetJson;
+  getBuffer: typeof httpGetBuffer;
+}
+
+/**
+ * The default fetcher: the mirror first when one is configured, then the
+ * GitHub release (by tag, then its asset through the API URL).
+ *
+ * The mirror is asked without a credential — none is even handed to the HTTP
+ * layer for that request. Its answer is used only when it is a valid
+ * compatibility.json; anything else (unreachable, 404, an error page) is a
+ * warning and GitHub is read exactly as before.
+ */
+export function compatFetcher(http: CompatHttp = { getJson: httpGetJson, getBuffer: httpGetBuffer }): CompatFetcher {
+  return async (source, token, context) => {
+    const mirrorUrl = compatMirrorUrl(source);
+    if (mirrorUrl) {
+      try {
+        const body = await http.getBuffer(mirrorUrl, {
+          token: null,
+          accept: "application/json",
+          timeoutMs: 15_000,
+          deadlineMs: 60_000,
+        });
+        const parsed = parseCompatibility(body.toString("utf8"));
+        if (!parsed.doc) throw new Error(`not a valid compatibility.json: ${parsed.errors.slice(0, 3).join("; ")}`);
+        if (context) context.location = mirrorUrl;
+        return body;
+      } catch (e) {
+        context?.warnings.push(
+          `cannot read compatibility.json from the mirror ${mirrorUrl}: ` +
+            `${e instanceof Error ? e.message : String(e)} — reading ${describe(source)} on GitHub instead`
+        );
+      }
+    }
+    return githubRelease(http, source, token);
+  };
+}
+
+export const githubCompatFetcher: CompatFetcher = compatFetcher();
+
+async function githubRelease(http: CompatHttp, source: CompatSourceConfig, token: Secret | null): Promise<Buffer> {
+  const release = await http.getJson<GitHubReleaseAssets>(
     `https://api.github.com/repos/${source.repo}/releases/tags/${encodeURIComponent(source.tag)}`,
     { token, timeoutMs: 15_000, deadlineMs: 30_000 }
   );
   const asset = (release.assets ?? []).find((a) => a.name === source.asset);
   const url = asset?.url ?? asset?.browser_download_url;
   if (!url) throw new Error(`release ${source.tag} of ${source.repo} has no asset ${source.asset}`);
-  return httpGetBuffer(url, {
+  return http.getBuffer(url, {
     token,
     accept: "application/octet-stream",
     timeoutMs: 15_000,
     deadlineMs: 60_000,
   });
-};
+}
 
 function describe(source: CompatSourceConfig): string {
   return `${source.repo}@${source.tag}/${source.asset}`;
@@ -113,16 +169,19 @@ export async function loadCompatibility(opts: CompatLoadOptions): Promise<Compat
   let fresh: CompatibilityDoc | null = null;
   let freshBody: Buffer | null = null;
 
+  const context: CompatFetchContext = { warnings: opts.warnings };
   try {
-    freshBody = await fetcher(opts.source, opts.token);
+    freshBody = await fetcher(opts.source, opts.token, context);
     const parsed = parseCompatibility(freshBody.toString("utf8"));
     if (parsed.doc) fresh = parsed.doc;
     else error = `published compatibility.json is invalid: ${parsed.errors.slice(0, 3).join("; ")}`;
   } catch (e) {
     const hint =
-      e instanceof HttpError && (e.statusCode === 401 || e.statusCode === 403 || e.statusCode === 404)
-        ? " (private repository? check credentials.github.token)"
-        : "";
+      e instanceof HttpError && e.rateLimited
+        ? " (GitHub is throttling this address or credential; the next run tries again)"
+        : e instanceof HttpError && (e.statusCode === 401 || e.statusCode === 403 || e.statusCode === 404)
+          ? " (private repository? check credentials.github.token)"
+          : "";
     error = `cannot read ${describe(opts.source)}: ${e instanceof Error ? e.message : String(e)}${hint}`;
   }
 
@@ -136,7 +195,7 @@ export async function loadCompatibility(opts: CompatLoadOptions): Promise<Compat
       return loaded(cached, "cache", opts.cacheFile, `published copy is stale (sequence ${fresh.sequence})`);
     }
     writeCache(opts.cacheFile, freshBody, opts.warnings);
-    return loaded(fresh, "network", describe(opts.source), null);
+    return loaded(fresh, "network", context.location ?? describe(opts.source), null);
   }
 
   const bundled = readFileDoc(opts.bundledFile, "bundled", opts.warnings);

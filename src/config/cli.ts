@@ -2,7 +2,7 @@ import { Command } from "commander";
 
 import { logger } from "../utils/logger";
 import { loadConfig, printableConfig } from "./loader";
-import { CONFIG_JSON_SCHEMA, effectiveLockFile } from "./schema";
+import { CONFIG_JSON_SCHEMA, StationCliConfig, effectiveLockFile } from "./schema";
 
 /**
  * `station-cli config check` — prints the effective configuration, which
@@ -15,6 +15,28 @@ import { CONFIG_JSON_SCHEMA, effectiveLockFile } from "./schema";
  * Credentials are shown only as present or absent. That is guaranteed by
  * construction (`Secret`), not by filtering this output.
  */
+/**
+ * What to say when no GitHub credential is configured. Nothing at all when
+ * every GitHub source (and compatibility.json) has a mirror — that set-up
+ * needs no credential; a softer line when only some have one.
+ */
+export function credentialHint(config: StationCliConfig): string | null {
+  const how =
+    "(pipe {\"credentials\":{\"github\":{\"token\":\"…\"}}} to --config-stdin, or set STATION_CLI_GITHUB_TOKEN)";
+  const github = Object.entries(config.firmware.sources).filter(([, s]) => s?.provider === "github");
+  const unmirrored = github.filter(([, s]) => !s?.mirror).map(([kind]) => `firmware.sources.${kind}`);
+  if (github.length && !config.compat.mirror) unmirrored.push("compat");
+  const anyMirror = github.some(([, s]) => !!s?.mirror) || !!config.compat.mirror;
+  if (!anyMirror) {
+    return `no GitHub credential: private firmware repositories will be unreadable ${how}`;
+  }
+  if (unmirrored.length === 0) return null;
+  return (
+    `no GitHub credential: ${unmirrored.join(", ")} has no mirror and is read from GitHub, ` +
+    `where a private repository will be unreadable ${how}`
+  );
+}
+
 export function registerConfigCommands(program: Command): void {
   const config = program.command("config").description("Inspect the layered configuration");
 
@@ -57,10 +79,8 @@ export function registerConfigCommands(program: Command): void {
         );
       }
       if (!loaded.config.credentials.github.token) {
-        hints.push(
-          "no GitHub credential: private firmware repositories will be unreadable " +
-            "(pipe {\"credentials\":{\"github\":{\"token\":\"…\"}}} to --config-stdin, or set STATION_CLI_GITHUB_TOKEN)"
-        );
+        const hint = credentialHint(loaded.config);
+        if (hint) hints.push(hint);
       }
       if (hints.length) process.stderr.write(hints.map((h) => `hint: ${h}`).join("\n") + "\n");
       if (loaded.errors.length) process.exit(1);

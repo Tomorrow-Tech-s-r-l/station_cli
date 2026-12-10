@@ -13,7 +13,7 @@ import {
 } from "./version";
 import { Channel, ReleaseCandidate, TargetKind } from "./types";
 import { Secret } from "../../config/secret";
-import { FirmwareSourceConfig } from "../../config/schema";
+import { FirmwareSourceConfig, mirrorListingUrl } from "../../config/schema";
 import { ComponentId, classifyTag, compareSemVer, parseSemVer } from "../../compat/semver";
 import { InstalledComponent, channelFloor, checkInstall, stationChannel } from "../../compat/compatibility";
 import { CompatLoad } from "../../compat/source";
@@ -34,6 +34,12 @@ import {
  *
  * Where firmware comes from is configuration (`firmware.sources`), never
  * source code: this binary is published and carries no deployment knowledge.
+ *
+ * A `github` source may name a `mirror`: a static, credential-free copy of
+ * the release listing and assets. It is read first and the selection below
+ * runs on it unchanged; GitHub with the token is the way back when the mirror
+ * cannot be read. Nothing about trust changes: every image, whichever host
+ * served it, must carry a signature made with the pinned release key.
  *
  * ## Which release may be installed
  * For a `github` source the answer comes from compatibility.json (see
@@ -135,6 +141,10 @@ const MAX_IMAGE_BYTES = 256 * 1024;
 /** Pages of 100 releases read per repository (500 releases). */
 const MAX_RELEASE_PAGES = 5;
 
+/** Ceilings on reading a mirror's listing: a dead mirror must not stall the run. */
+const MIRROR_LIST_TIMEOUT_MS = 15_000;
+const MIRROR_LIST_DEADLINE_MS = 60_000;
+
 /** Wall-clock ceiling on one image download, on top of the socket idle timeout. */
 const DOWNLOAD_DEADLINE_MS = 10 * 60 * 1000;
 
@@ -187,6 +197,8 @@ export interface CatalogOptions {
    * inject it.
    */
   legacyMinCli?: (release: GitHubRelease, repo: string, opts: CatalogOptions) => Promise<Version | null>;
+  /** Reads a release listing. Defaults to `httpGetJson`; tests inject it. */
+  listReleases?: typeof httpGetJson;
   /**
    * Release listings already fetched this run, by repository. A run that
    * resolves the same class twice (the pack release, against the boards as
@@ -253,13 +265,47 @@ export async function resolveCandidate(
   const cached = opts.releaseCache?.get(repo.toLowerCase());
   if (cached) return selectGithubCandidate(kind, source, cached, opts);
 
+  const getJson = opts.listReleases ?? httpGetJson;
+
+  // The mirror first, when one is configured: a static copy of the listing
+  // that needs no credential and has no request quota.
+  const mirrorUrl = mirrorListingUrl(source);
+  if (mirrorUrl) {
+    try {
+      // No credential is handed to the HTTP layer for a mirror request, on
+      // top of that layer's own rule of sending one to GitHub hosts only.
+      const listing = await getJson<unknown>(mirrorUrl, {
+        token: null,
+        accept: "application/json",
+        timeoutMs: MIRROR_LIST_TIMEOUT_MS,
+        deadlineMs: MIRROR_LIST_DEADLINE_MS,
+      });
+      if (!Array.isArray(listing)) throw new Error("not a release listing (expected a JSON array)");
+      const releases = listing as GitHubRelease[];
+      opts.releaseCache?.set(repo.toLowerCase(), releases);
+      return selectGithubCandidate(kind, source, releases, opts);
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      if (!opts.token) {
+        opts.warnings.push(
+          `Cannot list ${repo} releases from the mirror ${mirrorUrl}: ${why} — no GitHub credential is ` +
+            `configured to fall back on, so no ${kind} firmware is offered this run.`
+        );
+        return null;
+      }
+      opts.warnings.push(
+        `Cannot list ${repo} releases from the mirror ${mirrorUrl}: ${why} — falling back to GitHub.`
+      );
+    }
+  }
+
   // Every page, not only the first: the listing is ordered by creation date,
   // not by version, so a patch release of an older line can sit on page 2.
   let releases: GitHubRelease[] = [];
   try {
     for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
       const url = `https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`;
-      const batch = await httpGetJson<GitHubRelease[]>(url, { token: opts.token });
+      const batch = await getJson<GitHubRelease[]>(url, { token: opts.token });
       if (!Array.isArray(batch)) {
         releases = batch as unknown as GitHubRelease[];
         break;
@@ -269,9 +315,11 @@ export async function resolveCandidate(
     }
   } catch (e) {
     const hint =
-      e instanceof HttpError && (e.statusCode === 401 || e.statusCode === 404)
-        ? " (private repository? check credentials.github.token)"
-        : "";
+      e instanceof HttpError && e.rateLimited
+        ? " (GitHub is throttling this address or credential; the next run tries again)"
+        : e instanceof HttpError && (e.statusCode === 401 || e.statusCode === 404)
+          ? " (private repository? check credentials.github.token)"
+          : "";
     opts.warnings.push(
       `Cannot list releases for ${repo}: ${e instanceof Error ? e.message : String(e)}${hint}`
     );

@@ -201,7 +201,8 @@ async function runOnce(program: Command, opts: FwuOptions, phase: Phase): Promis
       "credentials cannot be passed as command-line flags — anything in argv is visible to every " +
         "user on this machine. Pipe them in instead, e.g. " +
         `echo '{"credentials":{"github":{"token":"…"}}}' | station-cli ${phase.name} --config-stdin, ` +
-        "or set STATION_CLI_GITHUB_TOKEN."
+        "or set STATION_CLI_GITHUB_TOKEN. (No credential is needed at all when the firmware " +
+        "sources and compat have a `mirror` configured.)"
     );
   }
 

@@ -36,6 +36,11 @@ export type FirmwareKind = "interface" | "powerbank";
  *   directly (version read from the file name). For bench and emulator tests
  *   of a firmware build before it is published; a `dev-` tag or a `PRERELEASE`
  *   marker file makes a release beta-only, exactly like a GitHub pre-release.
+ *
+ * A `github` source may also name a `mirror`: a static HTTPS copy of the same
+ * releases that needs no credential. It is read first; GitHub (with the token)
+ * stays the way back. The images it serves are signature-checked like any
+ * other, so a mirror can withhold a release but cannot forge one.
  */
 export interface FirmwareSourceConfig {
   provider: "github" | "dir";
@@ -43,6 +48,13 @@ export interface FirmwareSourceConfig {
   repo?: string;
   /** Absolute path of the release folder (`dir`). */
   path?: string;
+  /**
+   * HTTPS base URL of a release mirror (`github`). `<mirror>/releases.json`
+   * is a release listing in the GitHub shape (`tag_name`, `draft`,
+   * `prerelease`, `assets[].name/size/browser_download_url`). No credential
+   * is ever sent to it.
+   */
+  mirror?: string;
   /** Regex (source text, case-insensitive) an asset name must match. Defaults per device class. */
   assetPattern?: string;
   /**
@@ -80,11 +92,49 @@ export interface FirmwareConfig {
 /**
  * Where compatibility.json is published: asset `asset` of the GitHub release
  * tagged `tag` in `repo`. Read with credentials.github.token.
+ *
+ * `mirror`, when set, is a static HTTPS copy read first and without any
+ * credential: the URL of the file itself when it ends in `.json`, otherwise
+ * of the folder that holds `asset`. GitHub stays the way back.
  */
 export interface CompatSourceConfig {
   repo: string;
   tag: string;
   asset: string;
+  mirror?: string;
+}
+
+/**
+ * Why `value` cannot be used as a mirror URL, or null when it can. A mirror
+ * is public and read without credentials, so the URL must be plain HTTPS and
+ * must not carry any (user:password@, query string): it is printed in
+ * warnings and logs.
+ */
+export function mirrorUrlProblem(value: unknown): string | null {
+  const rule = "must be an https:// URL without credentials or query string";
+  if (typeof value !== "string" || !value.trim() || value !== value.trim()) return rule;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return rule;
+  }
+  if (url.protocol !== "https:" || !url.hostname) return rule;
+  if (url.username || url.password || url.search || url.hash) return rule;
+  return null;
+}
+
+/** `<mirror>/releases.json` of a firmware source; null when it has no mirror. */
+export function mirrorListingUrl(source: FirmwareSourceConfig): string | null {
+  if (!source.mirror) return null;
+  return `${source.mirror.replace(/\/+$/, "")}/releases.json`;
+}
+
+/** Where the mirrored compatibility.json is; null when no mirror is set. */
+export function compatMirrorUrl(source: CompatSourceConfig): string | null {
+  if (!source.mirror) return null;
+  const base = source.mirror.replace(/\/+$/, "");
+  return /\.json$/i.test(base) ? base : `${base}/${encodeURIComponent(source.asset)}`;
 }
 
 export interface LoggingConfig {
@@ -190,8 +240,8 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
     "sources",
   ],
   "firmware.sources": ["interface", "powerbank"],
-  "firmware.sources.*": ["provider", "repo", "path", "assetPattern", "rejectPattern"],
-  compat: ["repo", "tag", "asset"],
+  "firmware.sources.*": ["provider", "repo", "path", "mirror", "assetPattern", "rejectPattern"],
+  compat: ["repo", "tag", "asset", "mirror"],
   logging: ["jsonlFile"],
   credentials: ["github"],
   "credentials.github": ["token"],
@@ -260,6 +310,12 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
     }
   };
 
+  const mirror = (obj: Record<string, unknown>, scope: string) => {
+    if (obj.mirror === undefined) return;
+    const problem = mirrorUrlProblem(obj.mirror);
+    if (problem) err(`${scope}.mirror`, problem);
+  };
+
   if (doc.firmware !== undefined) {
     if (!isObject(doc.firmware)) {
       err("firmware", "must be an object");
@@ -306,6 +362,7 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
             ) {
               err(`${scope}.repo`, 'must be "owner/name"');
             }
+            mirror(s, scope);
             regex(s, "assetPattern", scope);
             regex(s, "rejectPattern", scope);
           }
@@ -325,6 +382,7 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
       }
       str(doc.compat, "tag", "compat");
       str(doc.compat, "asset", "compat");
+      mirror(doc.compat, "compat");
     }
   }
 
@@ -364,6 +422,9 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
 // Published JSON Schema
 // ---------------------------------------------------------------------------
 
+/** JSON Schema form of `mirrorUrlProblem`: https, no userinfo, no query, no fragment. */
+const MIRROR_URL_PATTERN = "^https://[^\\s/?#@]+(/[^\\s?#]*)?$";
+
 const source = {
   type: "object",
   additionalProperties: false,
@@ -379,6 +440,12 @@ const source = {
       type: "string",
       pattern: "^/",
       description: "Local release folder (one sub-folder per tag, or the .bin files directly).",
+    },
+    mirror: {
+      type: "string",
+      pattern: MIRROR_URL_PATTERN,
+      description:
+        "HTTPS base URL of a credential-free release mirror, read before GitHub (<mirror>/releases.json).",
     },
     assetPattern: { type: "string", minLength: 1, description: "Case-insensitive regex an asset name must match." },
     rejectPattern: {
@@ -435,11 +502,17 @@ export const CONFIG_JSON_SCHEMA = {
     compat: {
       type: "object",
       additionalProperties: false,
-      description: "Where compatibility.json is published (a GitHub release asset).",
+      description: "Where compatibility.json is published (a GitHub release asset, optionally mirrored).",
       properties: {
         repo: { type: "string", pattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
         tag: { type: "string", minLength: 1 },
         asset: { type: "string", minLength: 1 },
+        mirror: {
+          type: "string",
+          pattern: MIRROR_URL_PATTERN,
+          description:
+            "HTTPS URL of a credential-free copy, read before GitHub: the file itself when it ends in .json, else the folder holding `asset`.",
+        },
       },
     },
     logging: {
