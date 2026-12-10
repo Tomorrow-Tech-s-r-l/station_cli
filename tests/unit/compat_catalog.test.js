@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { selectGithubCandidate, resolveCandidate } = require("../../dist/S1TTXX/fwu/catalog");
+const { selectGithubCandidate, resolveCandidate, releaseListingProblem } = require("../../dist/S1TTXX/fwu/catalog");
 const { HttpError } = require("../../dist/S1TTXX/fwu/http");
 const { installedSet } = require("../../dist/S1TTXX/fwu/engine");
 const { loadCompatibility, compatFetcher } = require("../../dist/compat/source");
@@ -451,6 +451,60 @@ for (const [name, failure] of [
     assert.match(lines[0], /no GitHub credential is configured to fall back on, so no interface firmware is offered/);
   });
 }
+
+// A listing that parses as JSON but is not a usable release listing: wrong
+// field types (which the selection would trip over) or nothing in it at all.
+for (const [name, listing, why] of [
+  ["has an entry whose assets is not an array", [{ tag_name: "v3.0.3", assets: "x" }], /assets of entry 0 is not an array/],
+  ["has an entry whose tag_name is not a string", [{ tag_name: 303, assets: [] }], /entry 0 has no tag_name string/],
+  ["has an asset without a name", [{ tag_name: "v3.0.3", assets: [{ size: 1 }] }], /asset of entry 0 has no name string/],
+  ["has an asset whose download URL is not a string", [{ tag_name: "v3.0.3", assets: [{ name: "a.bin", browser_download_url: 7 }] }], /download URL that is not a string/],
+  ["has one bad entry after good ones", () => [...mirrorListing(boards), { tag_name: "v9.9.9", assets: {} }], /assets of entry \d+ is not an array/],
+  ["is empty", [], /the listing is empty/],
+  ["holds null", [null], /entry 0 is not an object/],
+  ["holds scalars", [1, "x"], /entry 0 is not an object/],
+  ["holds an empty object", [{}], /entry 0 has no tag_name string/],
+]) {
+  const body = () => (typeof listing === "function" ? listing() : listing);
+
+  test(`mirror: a listing that ${name} falls back to GitHub when a credential exists`, async () => {
+    const lister = fakeLister({ [MIRROR]: body(), [GITHUB_LIST]: boards });
+    const cache = new Map();
+    const o = mirrorOpts({ token: FAKE_TOKEN, listReleases: lister.fn, releaseCache: cache });
+    const c = await resolveCandidate("interface", o);
+    assert.equal(c.tag, "v3.0.3");
+    assert.equal(c.assetUrl.startsWith("https://api.github.com/"), true);
+    assert.deepEqual(lister.calls.map((x) => (x.url.startsWith(MIRROR) ? "mirror" : "github")), ["mirror", "github"]);
+    const line = o.warnings.find((w) => /from the mirror .*falling back to GitHub/.test(w));
+    assert.ok(line, o.warnings.join("\n"));
+    assert.match(line, /not a release listing/);
+    assert.match(line, why);
+    assert.deepEqual([...cache.values()], [boards], "the bad listing is never cached; GitHub's is");
+  });
+
+  test(`mirror: a listing that ${name} offers nothing, with one line, when no credential exists`, async () => {
+    const lister = fakeLister({ [MIRROR]: body(), [GITHUB_LIST]: boards });
+    const cache = new Map();
+    const o = mirrorOpts({ token: null, listReleases: lister.fn, releaseCache: cache });
+    assert.equal(await resolveCandidate("interface", o), null, "no exception reaches the engine");
+    assert.deepEqual(lister.calls.map((x) => x.url), [`${MIRROR}/releases.json`]);
+    const lines = o.warnings.filter((w) => /mirror/.test(w));
+    assert.equal(lines.length, 1, o.warnings.join("\n"));
+    assert.match(lines[0], /not a release listing/);
+    assert.match(lines[0], why);
+    assert.match(lines[0], /no GitHub credential is configured to fall back on/);
+    assert.equal(cache.size, 0, "the bad listing is never cached");
+  });
+}
+
+test("mirror: a listing with entries the selection skips (draft, foreign tag, no assets) is still read", async () => {
+  const listing = [...mirrorListing(boards), { tag_name: "nightly", draft: true }, { tag_name: "v0.0.1", assets: null }];
+  assert.equal(releaseListingProblem(listing), null);
+  const lister = fakeLister({ [MIRROR]: listing });
+  const o = mirrorOpts({ token: FAKE_TOKEN, listReleases: lister.fn });
+  assert.equal((await resolveCandidate("interface", o)).tag, "v3.0.3");
+  assert.equal(lister.calls.length, 1, "GitHub is not contacted");
+});
 
 test("mirror: a source without one lists GitHub exactly as before", async () => {
   const lister = fakeLister({ [GITHUB_LIST]: boards });

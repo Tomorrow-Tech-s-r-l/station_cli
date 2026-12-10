@@ -249,6 +249,41 @@ export function assetRules(kind: TargetKind, source: FirmwareSourceConfig | unde
 }
 
 /**
+ * Why `listing` cannot be used as a mirror's release listing, or null when it
+ * can. The mirror is a file somebody generates, so its shape is checked before
+ * the selection reads it: a non-empty array of objects, each with a string
+ * `tag_name` and, when present, an `assets` array of objects with a string
+ * `name`. An empty listing counts as unusable too — a firmware repository
+ * always has releases, so "none" means the copy is broken, and saying so lets
+ * the run fall back to GitHub instead of silently offering nothing.
+ */
+export function releaseListingProblem(listing: unknown): string | null {
+  if (!Array.isArray(listing)) return "expected a JSON array";
+  if (listing.length === 0) return "the listing is empty";
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const optionalString = (v: unknown) => v === undefined || v === null || typeof v === "string";
+  for (let i = 0; i < listing.length; i++) {
+    const entry: unknown = listing[i];
+    if (!isObj(entry)) return `entry ${i} is not an object`;
+    if (typeof entry.tag_name !== "string" || !entry.tag_name.trim()) {
+      return `entry ${i} has no tag_name string`;
+    }
+    if (entry.assets === undefined || entry.assets === null) continue;
+    if (!Array.isArray(entry.assets)) return `assets of entry ${i} is not an array`;
+    for (const asset of entry.assets as unknown[]) {
+      if (!isObj(asset) || typeof asset.name !== "string") {
+        return `an asset of entry ${i} has no name string`;
+      }
+      if (!optionalString(asset.browser_download_url) || !optionalString(asset.url)) {
+        return `an asset of entry ${i} has a download URL that is not a string`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Returns the newest release for `kind` that is eligible on the channel and
  * compatible with this CLI, or null when there is nothing to offer (including
  * when no source is configured — the planner reports that as NO_SOURCE).
@@ -271,6 +306,7 @@ export async function resolveCandidate(
   // that needs no credential and has no request quota.
   const mirrorUrl = mirrorListingUrl(source);
   if (mirrorUrl) {
+    let mirrored: GitHubRelease[] | null = null;
     try {
       // No credential is handed to the HTTP layer for a mirror request, on
       // top of that layer's own rule of sending one to GitHub hosts only.
@@ -280,10 +316,9 @@ export async function resolveCandidate(
         timeoutMs: MIRROR_LIST_TIMEOUT_MS,
         deadlineMs: MIRROR_LIST_DEADLINE_MS,
       });
-      if (!Array.isArray(listing)) throw new Error("not a release listing (expected a JSON array)");
-      const releases = listing as GitHubRelease[];
-      opts.releaseCache?.set(repo.toLowerCase(), releases);
-      return selectGithubCandidate(kind, source, releases, opts);
+      const problem = releaseListingProblem(listing);
+      if (problem) throw new Error(`not a release listing (${problem})`);
+      mirrored = listing as GitHubRelease[];
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       if (!opts.token) {
@@ -296,6 +331,12 @@ export async function resolveCandidate(
       opts.warnings.push(
         `Cannot list ${repo} releases from the mirror ${mirrorUrl}: ${why} — falling back to GitHub.`
       );
+    }
+    // Outside the try: only a listing that could not be read or is not one
+    // sends the run to GitHub, never a failure of the selection itself.
+    if (mirrored) {
+      opts.releaseCache?.set(repo.toLowerCase(), mirrored);
+      return selectGithubCandidate(kind, source, mirrored, opts);
     }
   }
 
