@@ -7,6 +7,7 @@ import {
   CONFIG_VERSION,
   StationCliConfig,
   defaultConfig,
+  invalidMirrorPaths,
   validateRaw,
 } from "./schema";
 
@@ -80,6 +81,28 @@ export function deepMerge(base: Raw, over: Raw): Raw {
   for (const [key, value] of Object.entries(over)) {
     if (value === undefined) continue;
     out[key] = isObject(value) && isObject(out[key]) ? deepMerge(out[key] as Raw, value) : value;
+  }
+  return out;
+}
+
+/**
+ * `doc` with the `mirror` key removed from the objects at `paths`. An unusable
+ * mirror (warned about by `validateRaw`) is dropped rather than refused: the
+ * layer that set it meant to change the mirror, so a mirror from a lower layer
+ * is not kept either, and the source is read from GitHub.
+ */
+function withoutMirrors(doc: Raw, paths: string[][]): Raw {
+  if (!paths.length) return doc;
+  const out: Raw = { ...doc };
+  for (const keys of paths) {
+    let node = out;
+    for (let i = 0; i < keys.length; i++) {
+      if (!isObject(node[keys[i]])) break;
+      const copy: Raw = { ...(node[keys[i]] as Raw) };
+      node[keys[i]] = copy;
+      node = copy;
+      if (i === keys.length - 1) delete node.mirror;
+    }
   }
   return out;
 }
@@ -228,7 +251,7 @@ export async function loadConfig(opts: LoadOptions = {}): Promise<LoadedConfig> 
     const { errors: e, warnings: w } = validateRaw(raw);
     for (const i of e) errors.push(`${name}${filePath ? ` (${filePath})` : ""}: ${i.path} ${i.message}`);
     for (const i of w) warnings.push(`${name}${filePath ? ` (${filePath})` : ""}: ${i.path} ${i.message}`);
-    merged = deepMerge(merged, raw);
+    merged = withoutMirrors(deepMerge(merged, raw), invalidMirrorPaths(raw));
     layers.push({ name, path: filePath, applied: true, keys: leafPaths(raw) });
   };
 

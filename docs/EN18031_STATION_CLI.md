@@ -216,10 +216,10 @@ What changed here:
 
 | Item | Behaviour | Code |
 |---|---|---|
-| Optional `mirror` on `firmware.sources.<kind>` and on `compat` | A static HTTPS copy read first; `provider` and `repo` unchanged. Must be plain `https://` with no embedded credentials or query string | `src/config/schema.ts` (`mirrorUrlProblem`) |
-| Listing | `<mirror>/releases.json` goes through the unchanged selection (`selectGithubCandidate`); assets are fetched from the URLs it lists | `src/S1TTXX/fwu/catalog.ts` (`resolveCandidate`) |
+| Optional `mirror` on `firmware.sources.<kind>` and on `compat` | A static HTTPS copy read first; `provider` and `repo` unchanged. Must be plain lowercase `https://` with no embedded credentials, query string, fragment or whitespace. Any other value is a warning, the key is dropped and the source is read from GitHub as if no mirror were set: a bad optional value never stops a firmware command, and a non-https mirror is never used | `src/config/schema.ts` (`mirrorUrlProblem`, `invalidMirrorPaths`), `src/config/loader.ts` |
+| Listing | `<mirror>/releases.json` is shape-checked (a non-empty array of objects with a string `tag_name` and, when present, an `assets` array of objects with a string `name`), then goes through the unchanged selection (`selectGithubCandidate`); assets are fetched from the URLs it lists | `src/S1TTXX/fwu/catalog.ts` (`resolveCandidate`, `releaseListingProblem`) |
 | compatibility.json | Mirror first, accepted only when it parses as valid; otherwise GitHub as before; sequence rule unchanged | `src/compat/source.ts` (`compatFetcher`) |
-| Fallback | Mirror unreadable and a token present: warn, use GitHub. No token: warn once, offer nothing from that source this run | `resolveCandidate` |
+| Fallback | Mirror unreadable, malformed or empty and a token present: warn, use GitHub. No token: warn once, offer nothing from that source this run. A bad listing is never cached and never aborts the run | `resolveCandidate` |
 | Token scope | The token is sent to `api.github.com` / `github.com` only (already so), and is not passed at all to a request that reads a mirror | `src/S1TTXX/fwu/http.ts` (`isGitHubApiHost`) |
 | Throttling | 429, 5xx and 403 with rate-limit headers are repeated at most twice, honouring `Retry-After` up to 30 s, inside the request deadline; a plain 401/403/404 is not repeated | `src/S1TTXX/fwu/http.ts` (`get`) |
 
@@ -243,16 +243,19 @@ Evidence:
 
 - `tests/unit/compat_catalog.test.js` ("mirror: …", "compat mirror: …", run
   by `npm test`): same candidate as the GitHub listing; no token handed to
-  the mirror request; fallback with and without a token for 404, unreachable
-  and not-a-listing; compat mirror first, fallback, stale copy, cache.
+  the mirror request; fallback with and without a token for 404, unreachable,
+  not-a-listing, wrongly typed entries and an empty listing; compat mirror
+  first, fallback, stale copy, cache.
 - `tests/fwu_http.test.js` ("backoff: …", "mirror: …", run by
   `npm run test:unit`): 429 then 200; plain 401/403/404 not repeated;
   rate-limit 403 repeated; attempt, wait and deadline bounds; no
   `Authorization` header on any request to the mirror; a mirror-served image
   with a wrong signature is refused.
 - `tests/config.test.js` ("mirror: …"): https accepted; http, embedded
-  credentials, query strings and non-URLs rejected; published JSON Schema and
-  validator agree.
+  credentials, query strings, a bare trailing `?` or `#`, an upper-case
+  scheme, whitespace and non-URLs warned about and dropped from the effective
+  configuration with no error; the validator accepts nothing the published
+  JSON Schema pattern refuses.
 
 Not covered here, and required before the finding can be closed: the mirror
 itself (bucket, publisher, what may be published), the installer writing

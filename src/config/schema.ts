@@ -105,6 +105,14 @@ export interface CompatSourceConfig {
 }
 
 /**
+ * The mirror URL rule as published in the JSON Schema: lowercase `https://`,
+ * a host without userinfo, an optional path, and no whitespace, `?` or `#`
+ * anywhere. `mirrorUrlProblem` applies it to the raw text, so the validator
+ * never accepts what the schema refuses.
+ */
+const MIRROR_URL_PATTERN = "^https://[^\\s/?#@]+(/[^\\s?#]*)?$";
+
+/**
  * Why `value` cannot be used as a mirror URL, or null when it can. A mirror
  * is public and read without credentials, so the URL must be plain HTTPS and
  * must not carry any (user:password@, query string): it is printed in
@@ -113,6 +121,10 @@ export interface CompatSourceConfig {
 export function mirrorUrlProblem(value: unknown): string | null {
   const rule = "must be an https:// URL without credentials or query string";
   if (typeof value !== "string" || !value.trim() || value !== value.trim()) return rule;
+  // The raw text, not only the parsed URL: the parser reports nothing for a
+  // bare trailing `?` or `#` and lower-cases the scheme, and a URL built by
+  // appending to such a base would ask for the wrong path.
+  if (!new RegExp(MIRROR_URL_PATTERN).test(value)) return rule;
   let url: URL;
   try {
     url = new URL(value);
@@ -126,13 +138,13 @@ export function mirrorUrlProblem(value: unknown): string | null {
 
 /** `<mirror>/releases.json` of a firmware source; null when it has no mirror. */
 export function mirrorListingUrl(source: FirmwareSourceConfig): string | null {
-  if (!source.mirror) return null;
+  if (!source.mirror || mirrorUrlProblem(source.mirror)) return null;
   return `${source.mirror.replace(/\/+$/, "")}/releases.json`;
 }
 
 /** Where the mirrored compatibility.json is; null when no mirror is set. */
 export function compatMirrorUrl(source: CompatSourceConfig): string | null {
-  if (!source.mirror) return null;
+  if (!source.mirror || mirrorUrlProblem(source.mirror)) return null;
   const base = source.mirror.replace(/\/+$/, "");
   return /\.json$/i.test(base) ? base : `${base}/${encodeURIComponent(source.asset)}`;
 }
@@ -250,6 +262,28 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+const MIRROR_IGNORED = "mirror ignored, GitHub is read instead";
+
+/**
+ * Where in a raw document a `mirror` is set to something unusable, as key
+ * paths (`["firmware", "sources", "interface"]`, `["compat"]`) of the objects
+ * holding it. `validateRaw` warns about each; the loader removes them from the
+ * effective configuration so the run continues on the GitHub path.
+ */
+export function invalidMirrorPaths(doc: unknown): string[][] {
+  const out: string[][] = [];
+  if (!isObject(doc)) return out;
+  const bad = (o: unknown) => isObject(o) && o.mirror !== undefined && mirrorUrlProblem(o.mirror) !== null;
+  const sources = isObject(doc.firmware) ? doc.firmware.sources : undefined;
+  if (isObject(sources)) {
+    for (const kind of ["interface", "powerbank"]) {
+      if (bad(sources[kind])) out.push(["firmware", "sources", kind]);
+    }
+  }
+  if (bad(doc.compat)) out.push(["compat"]);
+  return out;
+}
+
 /**
  * Checks a raw (pre-merge or merged) document. Returns hard errors and, for
  * keys the schema does not know, warnings — an unknown key in a hand-edited
@@ -313,7 +347,11 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
   const mirror = (obj: Record<string, unknown>, scope: string) => {
     if (obj.mirror === undefined) return;
     const problem = mirrorUrlProblem(obj.mirror);
-    if (problem) err(`${scope}.mirror`, problem);
+    // A warning, not an error: the mirror is optional and GitHub is still
+    // there, so a bad value must not stop firmware commands. The loader drops
+    // the key (`invalidMirrorPaths`), which is also what a CLI from before the
+    // key existed does with it.
+    if (problem) warnings.push({ path: `${scope}.mirror`, message: `${MIRROR_IGNORED}: ${problem}` });
   };
 
   if (doc.firmware !== undefined) {
@@ -421,9 +459,6 @@ export function validateRaw(doc: unknown): { errors: ValidationIssue[]; warnings
 // ---------------------------------------------------------------------------
 // Published JSON Schema
 // ---------------------------------------------------------------------------
-
-/** JSON Schema form of `mirrorUrlProblem`: https, no userinfo, no query, no fragment. */
-const MIRROR_URL_PATTERN = "^https://[^\\s/?#@]+(/[^\\s?#]*)?$";
 
 const source = {
   type: "object",
