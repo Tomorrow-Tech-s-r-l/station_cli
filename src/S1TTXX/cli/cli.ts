@@ -40,6 +40,7 @@ import {
   loadRestStore,
   nextRestRecord,
   rearmBlocked,
+  armedForMs,
   restKey,
   restingVoltage,
   saveRestStore,
@@ -313,6 +314,7 @@ export async function runS1TTXXSlots(
               needsCharging: boolean;
               holdOff: boolean;
               rearmBlocked: boolean;
+              armedForMs: number | undefined;
               resting: RestingVoltage | null;
             }> = [];
 
@@ -460,6 +462,12 @@ export async function runS1TTXXSlots(
                     restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
                     startTime
                   ),
+                armedForMs: armedForMs(
+                  powerBankInfo !== null
+                    ? restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)]
+                    : undefined,
+                  startTime
+                ),
                 resting,
               });
             }
