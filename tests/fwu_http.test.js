@@ -31,8 +31,10 @@ const {
   httpDownloadToFile,
   HttpError,
   isGitHubApiHost,
+  isRateLimited,
+  retryAfterMs,
 } = require("../dist/S1TTXX/fwu/http");
-const { ensureImage, selectGithubCandidate } = require("../dist/S1TTXX/fwu/catalog");
+const { ensureImage, selectGithubCandidate, resolveCandidate } = require("../dist/S1TTXX/fwu/catalog");
 const { parseCompatibility } = require("../dist/compat/compatibility");
 const { installedSet } = require("../dist/S1TTXX/fwu/engine");
 const { testSigner } = require("./helpers/signing");
@@ -183,7 +185,8 @@ test("a failed download leaves nothing behind for a later run to flash", suite, 
   try {
     const dir = tmpDir();
     const dest = path.join(dir, "image.bin");
-    await assert.rejects(() => httpDownloadToFile(`${s.origin}/asset`, dest));
+    // A 500 is asked again (see the backoff tests below); no real waiting here.
+    await assert.rejects(() => httpDownloadToFile(`${s.origin}/asset`, dest, { sleep: async () => {} }));
     assert.deepEqual(fs.readdirSync(dir), []);
   } finally {
     await s.close();
@@ -485,6 +488,304 @@ test("a legacy release never tested with this CLI is gated by its metadata.json 
     assert.equal(c.minCliVersion, null);
     assert.ok(opts.warnings.some((w) => /v3\.0\.1 .*needs station-cli >= 0\.3\.0 per its metadata\.json/.test(w)), opts.warnings.join("\n"));
     assert.deepEqual(s.seen.map((r) => r.url), ["/meta/v3.0.1", "/meta/v2.0.2"]);
+  } finally {
+    await s.close();
+  }
+});
+
+// --- backoff ---------------------------------------------------------------
+// A throttled or failing server is asked again a bounded number of times; a
+// refusal is not. The waits are injected, so nothing here really sleeps.
+
+/** Serves `answers` in order (the last one repeats): [status, headers?, body?]. */
+function scripted(answers) {
+  let i = 0;
+  return startServer((req, res) => {
+    const [status, headers = {}, body = ""] = answers[Math.min(i++, answers.length - 1)];
+    res.writeHead(status, headers);
+    res.end(body);
+  });
+}
+function recordedSleep() {
+  const waits = [];
+  return { waits, sleep: async (ms) => void waits.push(ms) };
+}
+const OK = [200, { "content-type": "application/json" }, JSON.stringify({ ok: true })];
+
+test("rate-limit detection: 429 always, 403 only with rate-limit headers", () => {
+  assert.equal(isRateLimited(429, {}), true);
+  assert.equal(isRateLimited(403, {}), false);
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "42" }), false);
+  assert.equal(isRateLimited(403, { "x-ratelimit-remaining": "0" }), true);
+  assert.equal(isRateLimited(403, { "retry-after": "30" }), true);
+  assert.equal(isRateLimited(401, { "retry-after": "30" }), false);
+  assert.equal(isRateLimited(404, { "x-ratelimit-remaining": "0" }), false);
+});
+
+test("the wait a response asks for: Retry-After seconds or date, else a spent quota's reset", () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  assert.equal(retryAfterMs({ "retry-after": "7" }, now), 7000);
+  assert.equal(retryAfterMs({ "retry-after": new Date(now + 4000).toUTCString() }, now), 4000);
+  assert.equal(retryAfterMs({ "retry-after": new Date(now - 4000).toUTCString() }, now), 0);
+  assert.equal(retryAfterMs({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now / 1000 + 12) }, now), 12000);
+  assert.equal(retryAfterMs({ "x-ratelimit-remaining": "5", "x-ratelimit-reset": String(now / 1000 + 12) }, now), null);
+  assert.equal(retryAfterMs({ "retry-after": "soon" }, now), null);
+  assert.equal(retryAfterMs({}, now), null);
+});
+
+test("backoff: 429 then 200 succeeds, waiting what Retry-After asks", suite, async () => {
+  const s = await scripted([[429, { "retry-after": "3" }], OK]);
+  const r = recordedSleep();
+  try {
+    assert.deepEqual(await httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), { ok: true });
+    assert.equal(s.seen.length, 2);
+    assert.deepEqual(r.waits, [3000]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: without Retry-After the built-in steps are used, growing", suite, async () => {
+  const s = await scripted([[429], [503], OK]);
+  const r = recordedSleep();
+  try {
+    assert.deepEqual(await httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), { ok: true });
+    assert.equal(s.seen.length, 3);
+    assert.equal(r.waits.length, 2);
+    assert.ok(r.waits[0] >= 2000 && r.waits[0] < 2500, String(r.waits[0]));
+    assert.ok(r.waits[1] >= 6000 && r.waits[1] < 6500, String(r.waits[1]));
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: a 403 carrying rate-limit headers is asked again", suite, async () => {
+  const s = await scripted([[403, { "x-ratelimit-remaining": "0", "retry-after": "1" }], OK]);
+  const r = recordedSleep();
+  try {
+    assert.deepEqual(await httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), { ok: true });
+    assert.equal(s.seen.length, 2);
+    assert.deepEqual(r.waits, [1000]);
+  } finally {
+    await s.close();
+  }
+});
+
+for (const status of [401, 403, 404]) {
+  test(`backoff: a plain ${status} is a refusal and is never asked again`, suite, async () => {
+    const s = await scripted([[status], OK]);
+    const r = recordedSleep();
+    try {
+      await assert.rejects(() => httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), (e) => {
+        assert.ok(e instanceof HttpError);
+        assert.equal(e.statusCode, status);
+        assert.equal(e.rateLimited, false);
+        return true;
+      });
+      assert.equal(s.seen.length, 1);
+      assert.deepEqual(r.waits, []);
+    } finally {
+      await s.close();
+    }
+  });
+}
+
+test("backoff: at most two more attempts, then the error says it was throttled", suite, async () => {
+  const s = await scripted([[429, { "retry-after": "1" }]]);
+  const r = recordedSleep();
+  try {
+    await assert.rejects(() => httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), (e) => {
+      assert.ok(e instanceof HttpError);
+      assert.equal(e.statusCode, 429);
+      assert.equal(e.rateLimited, true);
+      assert.match(e.message, /^HTTP 429 for .*\(rate limited\)$/);
+      return true;
+    });
+    assert.equal(s.seen.length, 3);
+    assert.deepEqual(r.waits, [1000, 1000]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: retries: 0 turns it off", suite, async () => {
+  const s = await scripted([[503], OK]);
+  const r = recordedSleep();
+  try {
+    await assert.rejects(() => httpGetJson(`${s.origin}/releases`, { sleep: r.sleep, retries: 0 }));
+    assert.equal(s.seen.length, 1);
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: a wait longer than the cap is not waited out — the request fails now", suite, async () => {
+  // An hourly quota that resets in 40 minutes: the next scheduled run retries.
+  const reset = String(Math.floor(Date.now() / 1000) + 40 * 60);
+  const s = await scripted([[403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset }], OK]);
+  const r = recordedSleep();
+  try {
+    await assert.rejects(() => httpGetJson(`${s.origin}/releases`, { sleep: r.sleep }), (e) => {
+      assert.equal(e.rateLimited, true);
+      assert.ok(e.retryAfterMs > 30 * 60 * 1000);
+      return true;
+    });
+    assert.equal(s.seen.length, 1);
+    assert.deepEqual(r.waits, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: a wait that would cross the deadline is not started", suite, async () => {
+  const s = await scripted([[429, { "retry-after": "20" }], OK]);
+  const r = recordedSleep();
+  try {
+    await assert.rejects(
+      () => httpGetJson(`${s.origin}/releases`, { sleep: r.sleep, deadlineMs: 5000 }),
+      (e) => e instanceof HttpError && e.statusCode === 429
+    );
+    assert.equal(s.seen.length, 1);
+    assert.deepEqual(r.waits, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: the deadline still bounds the whole call, waits included", suite, async () => {
+  const s = await scripted([[503, { "retry-after": "0" }]]);
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        httpGetJson(`${s.origin}/releases`, {
+          deadlineMs: 300,
+          retries: 1000,
+          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms + 20)),
+        }),
+      /exceeded .* deadline|HTTP 503/
+    );
+    assert.ok(Date.now() - started < 3000, "stopped by the deadline, not by the attempt count");
+  } finally {
+    await s.close();
+  }
+});
+
+test("backoff: a download refused once is fetched whole on the next attempt", suite, async () => {
+  const s = await scripted([[503], [200, {}, IMAGE]]);
+  const r = recordedSleep();
+  try {
+    const dir = tmpDir();
+    const dest = path.join(dir, "image.bin");
+    assert.equal(await httpDownloadToFile(`${s.origin}/asset`, dest, { sleep: r.sleep }), IMAGE.length);
+    assert.deepEqual(fs.readFileSync(dest), IMAGE);
+    assert.deepEqual(fs.readdirSync(dir), ["image.bin"]);
+    assert.equal(s.seen.length, 2);
+  } finally {
+    await s.close();
+  }
+});
+
+// --- release mirror ----------------------------------------------------------
+// End to end against a real HTTPS server standing in for the mirror: listing,
+// signature and image are all read from it, the selection is the one the
+// GitHub listing gives, and the configured credential (an obvious fake) never
+// reaches it on any request.
+test("mirror: listing, signature and image are read without the credential ever being sent", suite, async () => {
+  const FAKE_TOKEN = "FAKE-TOKEN-not-a-real-credential";
+  const doc = parseCompatibility(fs.readFileSync(path.join(__dirname, "fixtures", "compat", "compatibility.json"), "utf8")).doc;
+  const tags = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "releases", "S1TTXX-firmware.json"), "utf8"));
+  const s = await startServer((req, res) => {
+    if (req.url === "/v1/firmware/S1TTXX/releases.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(listing(s.origin)));
+    }
+    if (/\.bin\.sig$/.test(req.url)) {
+      res.writeHead(200);
+      return res.end(IMAGE_SIG);
+    }
+    if (/\.bin$/.test(req.url)) {
+      res.writeHead(200);
+      return res.end(IMAGE);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  // The mirror's trimmed shape: names, sizes and browser_download_url only.
+  const listing = (origin) =>
+    tags.map((r) => {
+      const v = r.tagName.replace(/^(dev-)?v/, "");
+      const at = (name) => `${origin}/v1/firmware/S1TTXX/${r.tagName}/${name}`;
+      return {
+        tag_name: r.tagName,
+        draft: r.isDraft,
+        prerelease: r.isPrerelease,
+        assets: [`S1TTXX-firmware-${v}.bin.sig`, `S1TTXX-merged-${v}.bin`, `S1TTXX-firmware-${v}.bin`].map((name) => ({
+          name,
+          size: name.endsWith(".sig") ? 64 : IMAGE.length,
+          browser_download_url: at(name),
+        })),
+      };
+    });
+  const device = (kind, version) => ({
+    kind, boardAddress: 0, slotIndex: kind === "powerbank" ? 1 : null, name: null,
+    versionRaw: version, version: version.split(".").map(Number), status: 0, reachable: true, error: null,
+  });
+  try {
+    const source = { provider: "github", repo: "Tomorrow-Tech-s-r-l/S1TTXX-firmware", mirror: `${s.origin}/v1/firmware/S1TTXX` };
+    const opts = {
+      channel: "stable",
+      sources: { interface: source },
+      token: FAKE_TOKEN,
+      cliVersion: [0, 5, 0],
+      cacheDir: tmpDir(),
+      cacheKeepPerKind: 2,
+      warnings: [],
+      releaseSigningKey: SIGNER.pubFile,
+      compat: { doc, origin: "network", location: "x", sequence: doc.sequence, generatedAt: null, error: null },
+      installed: installedSet(doc, { cliVersion: [0, 5, 0], channel: "stable", cliTag: "dev-v0.5.0" }, [device("interface", "3.0.1")], [device("powerbank", "3.0.2")]),
+    };
+    const viaGithub = await selectGithubCandidate("interface", { provider: "github", repo: source.repo }, listing("https://api.github.com"), { ...opts, warnings: [] });
+    const c = await resolveCandidate("interface", opts);
+    assert.equal(c?.tag, "v3.0.3", opts.warnings.join("\n"));
+    assert.equal(c.tag, viaGithub.tag, "the same release the GitHub listing selects");
+    assert.equal(c.assetName, viaGithub.assetName);
+    assert.equal(c.assetUrl, `${s.origin}/v1/firmware/S1TTXX/v3.0.3/S1TTXX-firmware-3.0.3.bin`);
+
+    const file = await ensureImage(c, opts);
+    assert.deepEqual(fs.readFileSync(file), IMAGE);
+
+    assert.deepEqual(s.seen.map((r) => r.url), [
+      "/v1/firmware/S1TTXX/releases.json",
+      "/v1/firmware/S1TTXX/v3.0.3/S1TTXX-firmware-3.0.3.bin.sig",
+      "/v1/firmware/S1TTXX/v3.0.3/S1TTXX-firmware-3.0.3.bin",
+    ]);
+    for (const r of s.seen) {
+      assert.equal(r.headers.authorization, undefined, `no Authorization header to the mirror (${r.url})`);
+      assert.equal(JSON.stringify(r.headers).includes(FAKE_TOKEN), false, `no credential in any header (${r.url})`);
+    }
+  } finally {
+    await s.close();
+  }
+});
+
+test("mirror: an image it serves without a valid signature is refused, like any other", suite, async () => {
+  const s = await startServer((req, res) => {
+    res.writeHead(200);
+    res.end(req.url.endsWith(".sig") ? SIGNER.sign(Buffer.from("some other image")) : IMAGE);
+  });
+  try {
+    const cacheDir = tmpDir();
+    const candidate = {
+      kind: "interface", tag: "v1.0.0", version: [1, 0, 0], prerelease: false,
+      assetName: "S1TTXX-firmware-1.0.0.bin",
+      assetUrl: `${s.origin}/v1/firmware/S1TTXX/v1.0.0/S1TTXX-firmware-1.0.0.bin`,
+      assetSizeBytes: IMAGE.length, minCliVersion: null,
+      signatureUrl: `${s.origin}/v1/firmware/S1TTXX/v1.0.0/S1TTXX-firmware-1.0.0.bin.sig`,
+    };
+    const opts = { channel: "stable", sources: {}, token: null, cliVersion: [0, 5, 0], cacheDir, cacheKeepPerKind: 2, warnings: [], releaseSigningKey: SIGNER.pubFile };
+    await assert.rejects(ensureImage(candidate, opts), (e) => e.code === "SIGNATURE");
+    assert.deepEqual(fs.readdirSync(cacheDir), [], "nothing is left in the cache");
   } finally {
     await s.close();
   }

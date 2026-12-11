@@ -32,22 +32,93 @@ export interface HttpOptions {
    * forever; this can.
    */
   deadlineMs?: number;
+  /**
+   * Extra attempts after a throttled or failed-server answer (429, 5xx, or a
+   * 403 that carries rate-limit headers). Default 2; 0 disables.
+   */
+  retries?: number;
+  /** Waits between attempts. Injected in tests so they do not sleep. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/** Extra attempts made by default after a retryable answer. */
+const DEFAULT_RETRIES = 2;
+/** Waits used when the server names none: before the 2nd and the 3rd attempt. */
+const RETRY_DELAYS_MS = [2_000, 6_000];
+/**
+ * Longest wait a server may ask for and still be retried. A longer one (a
+ * GitHub hourly quota that resets in 40 minutes) is not waited out inside a
+ * run that may be holding the firmware lock: the request fails at once and
+ * the next scheduled run tries again.
+ */
+const MAX_RETRY_WAIT_MS = 30_000;
 
 function tokenValue(token: HttpOptions["token"]): string | null {
   if (!token) return null;
   return typeof token === "string" ? token : token.reveal();
 }
 
+type ResponseHeaders = Record<string, string | string[] | undefined>;
+
 export class HttpError extends Error {
+  /** True when the answer is a throttle (429, or a 403 with rate-limit headers). */
+  readonly rateLimited: boolean;
+  /** How long the server asked the client to wait, when it said; else null. */
+  readonly retryAfterMs: number | null;
+
   constructor(
     message: string,
     readonly statusCode: number,
-    readonly url: string
+    readonly url: string,
+    headers: ResponseHeaders = {}
   ) {
     super(message);
     this.name = "HttpError";
+    this.rateLimited = isRateLimited(statusCode, headers);
+    this.retryAfterMs = this.rateLimited || statusCode >= 500 ? retryAfterMs(headers, Date.now()) : null;
   }
+}
+
+function header(headers: ResponseHeaders, name: string): string | null {
+  const v = headers[name];
+  const first = Array.isArray(v) ? v[0] : v;
+  return typeof first === "string" && first.trim() ? first.trim() : null;
+}
+
+/**
+ * True for a throttle answer: 429 always; 403 only when the response says it
+ * is one (`Retry-After`, or a spent `X-RateLimit-Remaining`). A plain 403 is
+ * a refusal — wrong or missing credential, private repository — and asking
+ * again cannot change it.
+ */
+export function isRateLimited(statusCode: number, headers: ResponseHeaders): boolean {
+  if (statusCode === 429) return true;
+  if (statusCode !== 403) return false;
+  return header(headers, "retry-after") !== null || header(headers, "x-ratelimit-remaining") === "0";
+}
+
+/**
+ * The wait a response asks for, in milliseconds: `Retry-After` (seconds or an
+ * HTTP date), else the `X-RateLimit-Reset` epoch of a spent quota. Null when
+ * it names none.
+ */
+export function retryAfterMs(headers: ResponseHeaders, nowMs: number): number | null {
+  const ra = header(headers, "retry-after");
+  if (ra !== null) {
+    if (/^\d+$/.test(ra)) return Number(ra) * 1000;
+    const at = Date.parse(ra);
+    if (!Number.isNaN(at)) return Math.max(0, at - nowMs);
+  }
+  const reset = header(headers, "x-ratelimit-reset");
+  if (reset !== null && /^\d+$/.test(reset) && header(headers, "x-ratelimit-remaining") === "0") {
+    return Math.max(0, Number(reset) * 1000 - nowMs);
+  }
+  return null;
+}
+
+/** True when asking again may give a different answer. */
+function isRetryable(e: unknown): e is HttpError {
+  return e instanceof HttpError && (e.rateLimited || e.statusCode === 429 || e.statusCode >= 500);
 }
 
 /**
@@ -65,7 +136,7 @@ export function isGitHubApiHost(hostname: string): boolean {
 
 interface RawResponse {
   statusCode: number;
-  headers: Record<string, string | string[] | undefined>;
+  headers: ResponseHeaders;
   body: Buffer;
 }
 
@@ -125,9 +196,8 @@ function request(
 
         if (status < 200 || status >= 300) {
           res.resume();
-          reject(
-            new HttpError(`HTTP ${status} for ${url}`, status, url)
-          );
+          const throttled = isRateLimited(status, res.headers) ? " (rate limited)" : "";
+          reject(new HttpError(`HTTP ${status} for ${url}${throttled}`, status, url, res.headers));
           return;
         }
 
@@ -161,28 +231,72 @@ function request(
   });
 }
 
-/** Applies `opts.deadlineMs` to a request, if set. */
-function withDeadline<T>(p: Promise<T>, opts: HttpOptions, url: string): Promise<T> {
-  if (!opts.deadlineMs) return p;
-  let timer: NodeJS.Timeout;
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * One GET, asked again when the server throttles or fails.
+ *
+ * Retried: 429, 5xx, and a 403 that carries rate-limit headers — at most
+ * `opts.retries` more times (default 2), waiting what `Retry-After` (or a
+ * spent quota's reset time) asks for, else a short fixed step. Never retried:
+ * every other status (401, a plain 403, 404 …), a wait longer than
+ * MAX_RETRY_WAIT_MS, and a wait that would cross `opts.deadlineMs` — the
+ * deadline bounds the whole call, waits included.
+ *
+ * A retry starts again from the original URL, so the credential rule (GitHub
+ * hosts only) is applied afresh on every hop of every attempt. A refused
+ * response is rejected before any byte reaches `sink`, so a download can be
+ * asked for again into the same file.
+ */
+async function get(url: string, opts: HttpOptions, sink?: fs.WriteStream): Promise<RawResponse> {
+  const startedAt = Date.now();
+  const deadlineAt = opts.deadlineMs ? startedAt + opts.deadlineMs : null;
+  const retries = Math.max(0, opts.retries ?? DEFAULT_RETRIES);
+  const sleep = opts.sleep ?? defaultSleep;
+
+  let timer: NodeJS.Timeout | undefined;
+  let expired = false;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`Request exceeded ${Math.round(opts.deadlineMs! / 1000)}s deadline: ${url}`)),
-      opts.deadlineMs
-    );
+    if (!opts.deadlineMs) return;
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error(`Request exceeded ${Math.round(opts.deadlineMs! / 1000)}s deadline: ${url}`));
+    }, opts.deadlineMs);
   });
-  return Promise.race([p, deadline]).finally(() => clearTimeout(timer));
+
+  const attempts = async (): Promise<RawResponse> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request(url, opts, MAX_REDIRECTS, sink);
+      } catch (e) {
+        if (expired || attempt >= retries || !isRetryable(e)) throw e;
+        const step = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+        // A little spread, so stations throttled together do not return together.
+        const wait = e.retryAfterMs ?? step + Math.floor(Math.random() * 500);
+        if (wait > MAX_RETRY_WAIT_MS) throw e;
+        if (deadlineAt !== null && Date.now() + wait >= deadlineAt) throw e;
+        await sleep(wait);
+        if (expired) throw e;
+      }
+    }
+  };
+
+  try {
+    return await Promise.race([attempts(), deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** GETs `url` and parses the body as JSON. */
 export async function httpGetJson<T>(url: string, opts: HttpOptions = {}): Promise<T> {
-  const res = await withDeadline(request(url, opts, MAX_REDIRECTS), opts, url);
+  const res = await get(url, opts);
   return JSON.parse(res.body.toString("utf8")) as T;
 }
 
 /** GETs `url` and returns the raw body. */
 export async function httpGetBuffer(url: string, opts: HttpOptions = {}): Promise<Buffer> {
-  const res = await withDeadline(request(url, opts, MAX_REDIRECTS), opts, url);
+  const res = await get(url, opts);
   return res.body;
 }
 
@@ -202,11 +316,7 @@ export async function httpDownloadToFile(
   await fs.promises.rm(tmpPath, { force: true });
   const sink = fs.createWriteStream(tmpPath);
   try {
-    await withDeadline(
-      request(url, { ...opts, accept: opts.accept ?? "application/octet-stream" }, MAX_REDIRECTS, sink),
-      opts,
-      url
-    );
+    await get(url, { ...opts, accept: opts.accept ?? "application/octet-stream" }, sink);
   } catch (e) {
     sink.destroy();
     await fs.promises.rm(tmpPath, { force: true });

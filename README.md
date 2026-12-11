@@ -247,6 +247,50 @@ The kiosk only fills in `sources` the station config leaves out, so a `dir`
 source in `/etc/station-cli/config.json` makes the kiosk's own scheduled
 update install that build.
 
+**A release mirror** (optional `"mirror"` on a `github` source and on
+`compat`) is a static HTTPS copy of the same releases that needs no
+credential. When set it is read first; GitHub with the token is the way back.
+Without the key nothing changes.
+
+```json
+"sources": {
+  "interface": { "provider": "github", "repo": "your-org/S1TTXX-firmware",
+                 "mirror": "https://mirror.example.com/v1/firmware/S1TTXX" },
+  "powerbank": { "provider": "github", "repo": "your-org/P1TT2C-firmware",
+                 "mirror": "https://mirror.example.com/v1/firmware/P1TT2C" }
+}
+```
+
+- `<mirror>/releases.json` is a release listing in the GitHub shape, trimmed
+  to what the catalog reads: `tag_name`, `draft`, `prerelease` and
+  `assets[].name` / `size` / `browser_download_url`. The selection (channel,
+  compatibility.json, asset rules, signature) runs on it unchanged, and the
+  assets are downloaded from the URLs it lists.
+- `provider` and `repo` stay as they are: `repo` is still what
+  compatibility.json is checked against, and where the fallback reads.
+- The value must be a plain `https://` URL — no `user:password@`, no query
+  string. The GitHub credential is never sent to it: it goes to
+  `api.github.com` / `github.com` only, and is not even handed to the request
+  that reads a mirror.
+- If the listing cannot be read (unreachable, 404, not a JSON array) and a
+  GitHub credential is configured, the run warns and lists GitHub as before.
+  With no credential it warns once and offers nothing from that source this
+  run; the devices keep their firmware.
+- A mirror changes where bytes come from, not what is trusted: an image is
+  flashed only if its detached signature verifies against the pinned
+  release-signing key, whichever host served it. A wrong or stale listing can
+  at most withhold a release.
+- A CLI older than this key reports it as an unknown key (a warning) and
+  keeps using GitHub with the token, so one config file suits both.
+
+**Throttling.** A request answered 429, 5xx, or 403 with rate-limit headers
+(`Retry-After`, or `X-RateLimit-Remaining: 0`) is repeated at most twice,
+waiting what the server asks for (else about 2 s, then 6 s). A plain 401, 403
+or 404 is a refusal and is not repeated. A wait longer than 30 s (a spent
+hourly quota) is not sat out while the firmware lock may be held: the request
+fails with `(rate limited)` in its message and the next scheduled run tries
+again. A request's overall deadline covers its waits too.
+
 **Credentials.** A credential passed as a flag would be readable by every user
 on the machine through the process list, so the CLI refuses one. Pipe it in
 with `--config-stdin`, or set `STATION_CLI_GITHUB_TOKEN`. Inside the CLI a
@@ -269,7 +313,8 @@ release-compatibility-cli turns their evidence into `compatibility.json` — the
 every release towards every other component — published as asset
 `compatibility.json` of its release `current`.
 
-The CLI reads it with the GitHub credential, keeps the last good copy next to
+The CLI reads it with the GitHub credential (or from `compat.mirror`, below,
+with none), keeps the last good copy next to
 the firmware images (`<firmware.cacheDir>/compatibility.json`), and falls back
 to the copy bundled into the executable at build time. Floors only gate
 installs: nothing already running is stopped because of them.
@@ -320,6 +365,14 @@ before cutovers) is read the strict way, every release enforced.
 ```
 
 (the default; `STATION_CLI_COMPAT_REPO` / `_TAG` / `_ASSET` override it).
+
+An optional `"mirror"` here is read first, without any credential: the URL of
+the file itself when it ends in `.json`, otherwise of the folder that holds
+`asset` (`https://mirror.example.com/v1/compat` reads
+`…/v1/compat/compatibility.json`). It is used only if it parses as a valid
+compatibility.json; otherwise the run warns and reads the GitHub release as
+above. The sequence rule is unchanged: a mirror copy older than the cached
+one never replaces it.
 
 **Capabilities.** Callers probe what a binary can do instead of comparing
 version numbers:
@@ -387,7 +440,7 @@ protocol, so the real code runs end to end. CI runs the suite on every build.
 | `config.test.js` | Layer precedence, validation, and that a credential cannot leak |
 | `fwu_lock.test.js` | The firmware lock, including stale-lock recovery |
 | `fwu_cli.test.js` | The built binary, spawned: refusals and the stdout/stderr contract |
-| `fwu_http.test.js`, `fwu_catalog.test.js`, `fwu_wire_validation.test.js`, `check_workflows.test.js` | Downloads, asset rules, host-side guards, the CI guard |
+| `fwu_http.test.js`, `fwu_catalog.test.js`, `fwu_wire_validation.test.js`, `check_workflows.test.js` | Downloads, the throttling backoff, a release mirror end to end (no credential sent to it), asset rules, host-side guards, the CI guard |
 | `unit/compat.test.js`, `unit/compat_catalog.test.js` (`npm test`) | SemVer precedence and the tag grammar on the real release lists, compatibility.json validation, the consumer rule, firmware candidate selection, network/cache/bundled fallback |
 | `unit/compat_parity.test.js` (`npm test`) | release-compatibility-cli's shared consumer-rule cases (per installing channel), and the catalog on the compatibility.json computed from real contract runs |
 | `unit/contract_scripts.test.js` (`npm test`) | The CI helpers: contract matrix, evidence verdicts, the release gate, metadata.json floors per channel and carry-forward provenance |
