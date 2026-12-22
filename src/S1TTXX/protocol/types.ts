@@ -125,6 +125,8 @@ export interface SlotErrorInfo {
   boardAddress: number;
   slotIndex: number;
   error: SlotError;
+  // Stable token for the cause, when a request failed (README, "Error codes").
+  errorCode?: string;
   message?: string;
 }
 

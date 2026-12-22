@@ -2,6 +2,7 @@ import { Command, Option } from "commander";
 
 import { logger } from "../../../utils/logger";
 import { selectPort } from "../../../utils/port_selector";
+import { errorMessage, thrownErrorCode } from "../../../utils/command_error";
 import { SerialService } from "../../services/serial";
 import {
   getModel,
@@ -318,7 +319,8 @@ function emitFailure(error: unknown, trace: string | undefined): void {
     timestamp: new Date().toISOString(),
     trace: trace ?? null,
     stationModel: getModel(),
-    error: error instanceof Error ? error.message : String(error),
+    errorCode: thrownErrorCode(error),
+    error: errorMessage(error),
   };
   if (error instanceof UsageError && error.details.length) out.errors = error.details;
   if (error instanceof FirmwareLockHeldError) out.lock = { file: error.lockFile, ...error.info };

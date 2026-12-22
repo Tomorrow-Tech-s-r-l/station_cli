@@ -1,4 +1,6 @@
 import * as fs from "node:fs";
+import { errorMessage } from "../../../utils/command_error";
+import { LinkError } from "../../../utils/link_error";
 import * as path from "node:path";
 
 import { SerialService } from "../../services/serial";
@@ -269,7 +271,8 @@ export async function runFwuSession(
       if (thrown !== null) {
         // Same contract as before: a device that stays silent is a transport
         // failure, reported by the engine as "stopped answering".
-        throw new Error(`${thrown instanceof Error ? thrown.message : String(thrown)} (${after})`);
+        const message = `${errorMessage(thrown)} (${after})`;
+        throw thrown instanceof LinkError ? new LinkError(thrown.code, message) : new Error(message);
       }
       await abort();
       return fail({ stage: stages.data, code: r!.status, message: `DATA failed ${after}: ${why}` });
