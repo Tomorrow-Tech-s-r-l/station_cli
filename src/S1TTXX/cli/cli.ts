@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import {
   MAXIMUM_POWER_LEVEL,
   MAXIMUM_SLOT_ADDRESS,
@@ -30,6 +30,7 @@ import {
   thrownErrorCode,
   thrownFailure,
 } from "../../utils/command_error";
+import { LinkError } from "../../utils/link_error";
 import { selectPort } from "../../utils/port_selector";
 import { isNoRetryMode } from "../../utils/test_modes";
 import {
@@ -123,6 +124,21 @@ async function openStation(): Promise<SerialService> {
   const service = new SerialService(await selectPort());
   await service.connect();
   return service;
+}
+
+/**
+ * The fields a command decoded from an accepted reply. A reply too short to
+ * decode is left as raw bytes by the command, so it does not parse here.
+ */
+function decodeReply(data: Buffer): any {
+  try {
+    return JSON.parse(data.toString());
+  } catch {
+    throw new LinkError(
+      "INVALID_RESPONSE",
+      `The board accepted the request but its answer is incomplete (${data.length} byte(s) of data)`
+    );
+  }
 }
 
 /**
@@ -309,7 +325,7 @@ export async function runS1TTXXSlots(
 
         if (response.success) {
           try {
-            const slotsInfo = JSON.parse(response.data.toString());
+            const slotsInfo = decodeReply(response.data);
             debug.success("Slots status: ", slotsInfo);
 
             // Phase 1: Collect slot information for this board
@@ -352,7 +368,7 @@ export async function runS1TTXXSlots(
                 try {
                   const statusResponse = await statusCommand.execute(i, j);
                   if (statusResponse.success) {
-                    powerBankInfo = JSON.parse(statusResponse.data.toString());
+                    powerBankInfo = decodeReply(statusResponse.data);
 
                     if (!isBatteryInfoValid(powerBankInfo)) {
                       // Look twice before rewriting anything. A real fault is
@@ -558,7 +574,7 @@ export async function runS1TTXXSlots(
               boardAddress: i,
               slotIndex: -1,
               error: SlotError.INVALID_RESPONSE,
-              errorCode: "INVALID_RESPONSE",
+              errorCode: thrownErrorCode(error),
               message:
                 "Failed to parse slots info response: " +
                 errorMessage(error),
@@ -660,7 +676,8 @@ export function registerS1TTXXCommands(program: Command): void {
         const slotsResp = await slotsCommand.execute(slotMapping.boardAddress);
 
         if (!slotsResp.success) {
-          let error = {
+          const error = {
+            success: false,
             index: parseInt(options.index),
             boardAddress: slotMapping.boardAddress,
             slotIndex: slotMapping.slotInBoard,
@@ -677,7 +694,7 @@ export function registerS1TTXXCommands(program: Command): void {
           // bitmap here, which made the two commands disagree about the same
           // slot: a station that sets the fill bit on an empty slot produced
           // `state: "empty"` with `isPowerbankPresent: true` in one object.
-          const slotsInfo = JSON.parse(slotsResp.data.toString());
+          const slotsInfo = decodeReply(slotsResp.data);
           isAvailable =
             slotsInfo.lockedSlots[slotMapping.slotInBoard] == SLOT_LOCKED;
           const isPowerbankPresent = isAvailable;
@@ -712,7 +729,7 @@ export function registerS1TTXXCommands(program: Command): void {
             );
 
             if (response.success) {
-              const powerBankInfo = JSON.parse(response.data.toString());
+              const powerBankInfo = decodeReply(response.data);
               const powerLevel = calculatePowerLevel(
                 powerBankInfo?.currentCharge,
                 powerBankInfo?.totalCharge,
@@ -881,7 +898,7 @@ export function registerS1TTXXCommands(program: Command): void {
       "Powerbank serial number (exactly 10 characters)",
       (value: string) => {
         if (value.length !== 10) {
-          throw new Error("Serial number must be exactly 10 characters");
+          throw new InvalidArgumentError("Serial number must be exactly 10 characters");
         }
         return value;
       }
@@ -892,7 +909,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Total charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Total charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -903,7 +920,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Current charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Current charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -914,7 +931,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Cutoff charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Cutoff charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -925,7 +942,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const cycles = parseInt(value);
         if (isNaN(cycles) || cycles < 0 || cycles > 65535) {
-          throw new Error("Cycles must be between 0 and 65535");
+          throw new InvalidArgumentError("Cycles must be between 0 and 65535");
         }
         return value;
       }

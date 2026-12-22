@@ -28,7 +28,8 @@ export interface TimeoutEvidence {
 /**
  * Explain a timeout. An unplugged station cable, an unpowered station and the
  * wrong port all look the same from here (silence), so that message lists them
- * as things to check instead of claiming one.
+ * as things to check instead of claiming one. Keep each message under about
+ * 200 characters: a caller may show only the end of stderr.
  */
 export function describeTimeout(e: TimeoutEvidence): LinkError {
   const board = `board ${e.boardAddress}`;
@@ -55,8 +56,8 @@ export function describeTimeout(e: TimeoutEvidence): LinkError {
   }
   return new LinkError(
     "NO_RESPONSE",
-    `No answer from ${board}: serial port ${e.portPath} is open but nothing was received in ${e.timeoutMs}ms. ` +
-      `Check that the cable to the station is plugged in, the station is powered, and this is the right port`
+    `No answer from ${board}: nothing was received on ${e.portPath} in ${e.timeoutMs}ms. ` +
+      `Check the station cable, its power and the port; if other boards answer, check ${board}`
   );
 }
 

@@ -66,28 +66,13 @@ station-cli pb-link-stats -b 0 --reset   # station-side link attempts/retries/ti
 
 ## Error codes
 
-Every command that prints JSON carries `errorCode`: `null` on success, else one
-of the tokens below. Branch on `errorCode`; `error.message` is for people and
-may change. In `slots` each entry of `errors` has its own `errorCode`, and in
-`fw-status` each device that could not be read does. `stats` and
-`pb-link-stats` print text, so they put it on stderr: `Error [NO_RESPONSE]: ...`.
+Every command that prints JSON carries `errorCode`: `null` on success, else a
+stable token to branch on (`NO_RESPONSE`, `PORT_OPEN_FAILED`, `TIMEOUT`, ...).
+`error.message` is for people and may change.
 
-| `errorCode` | What the CLI observed | How to reproduce it |
-|---|---|---|
-| `PORT_NOT_FOUND` | auto-detect saw no USB serial adapter | unplug the USB adapter from the computer, run without `--port` |
-| `PORT_OPEN_FAILED` | the OS refused to open the port | `--port /dev/nope`, or a port another program holds |
-| `PORT_DISCONNECTED` | the adapter went away during the command | pull the USB adapter while the command runs |
-| `NO_RESPONSE` | port open, nothing received at all | unplug the cable between adapter and station, or power the station off |
-| `BOARD_NO_RESPONSE` | this board is silent, but the station answered earlier in the same command | `slots` with one interface board disconnected |
-| `INVALID_RESPONSE` | something arrived, but it was not a usable answer | wrong device on the port, noisy cable |
-| `TIMEOUT`, `ERR_*` | the board answered with an error status (`TIMEOUT`: the powerbank did not answer the board) | `status -i <n>` on a pack with dirty contacts |
-| `FWU_FAILED` | a manual flash was refused or failed; `error.stage` says where | |
-| `IN_BOOTLOADER` | `fw-status`: no valid application, only the bootloader answers | |
-| `NOT_SUPPORTED` | the station firmware lacks the feature | `pb-link-attempts` on older firmware |
-| `EXCEPTION` | anything else (bad file, bad configuration, a bug) | |
-
-An unplugged station cable, an unpowered station and a wrong port are all just
-silence to the computer, so they share `NO_RESPONSE`.
+[docs/ERROR_RESPONSES.md](docs/ERROR_RESPONSES.md) lists every token, what each
+command a kiosk application runs answers on each failure (exit code, stdout,
+stderr), and how to reproduce them with or without a station.
 
 ## Headless firmware updates
 

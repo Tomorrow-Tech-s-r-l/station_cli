@@ -41,8 +41,8 @@ test("a silent line is NO_RESPONSE and names the port and the cable", async () =
   const service = await connected();
   await assert.rejects(service.sendMessage(slots(0)), (e) => {
     assert.equal(e.code, "NO_RESPONSE");
-    assert.match(e.message, /\/dev\/fake is open but nothing was received/);
-    assert.match(e.message, /cable to the station/);
+    assert.match(e.message, /nothing was received on \/dev\/fake/);
+    assert.match(e.message, /station cable/);
     return true;
   });
 });
