@@ -18,7 +18,7 @@
     "url": "https://github.com/Tomorrow-Tech-s-r-l/station_cli.git"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "pkg": {
     "assets": [
@@ -60,7 +60,7 @@
   "license": "ISC",
   "devDependencies": {
     "@types/node": "^22.15.21",
-    "@yao-pkg/pkg": "^6.25.0",
+    "@yao-pkg/pkg": "^6.27.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
   },
