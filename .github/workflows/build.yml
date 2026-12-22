@@ -50,8 +50,10 @@ jobs:
             runner: '["self-hosted","Linux","X64"]'
             build_script: build:executable:linux-x64
             artifact_name: station-cli-linux-x64
+          # Our own Mac: GitHub's hosted ones were out of capacity for hours,
+          # and the release needs every leg.
           - os: macos-arm64
-            runner: '["macos-latest"]'
+            runner: '["self-hosted","macOS","ARM64"]'
             build_script: build:executable:macos
             artifact_name: station-cli-macos-arm64
           - os: windows-x64
