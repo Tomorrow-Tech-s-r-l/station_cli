@@ -48,7 +48,7 @@ export interface InstalledTarget extends TargetRef {
   slot?: SlotCondition;
   /** Why the version could not be read, when `reachable` is false. */
   error: string | null;
-  /** Stable token for `error` (README, "Error codes"), when a request failed. */
+  /** Stable token for `error` (docs/ERROR_RESPONSES.md), when a request failed. */
   errorCode?: string;
   /**
    * The application did not answer but the bootloader did: the device has no

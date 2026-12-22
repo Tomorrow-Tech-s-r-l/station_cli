@@ -5,7 +5,7 @@
  *   error      { code, message }: device status (-1 when the host failed) and
  *              text for people, which may change between releases
  *
- * The tokens are listed in README.md, "Error codes".
+ * The tokens are listed in docs/ERROR_RESPONSES.md.
  */
 import { LinkError } from "./link_error";
 import { logger } from "./logger";
