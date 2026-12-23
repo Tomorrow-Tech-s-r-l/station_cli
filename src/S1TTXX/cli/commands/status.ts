@@ -10,6 +10,12 @@ import {
 } from "../../../utils/constants";
 // Buffer is a Node.js built-in, no import needed
 
+/**
+ * Serial to status byte: the shortest reply any board firmware sends. A shorter
+ * one is returned undecoded, and callers report it as INVALID_RESPONSE.
+ */
+const STATUS_REPLY_MIN_BYTES = 23;
+
 export class StatusCommand extends BaseCommand {
   async execute(
     boardAddress: number,
@@ -28,7 +34,7 @@ export class StatusCommand extends BaseCommand {
     };
 
     const response = await this.executeCommand(message);
-    if (response.success && response.data.length >= 19) {
+    if (response.success && response.data.length >= STATUS_REPLY_MIN_BYTES) {
       // Parse powerbank info from response data.
       // Layout (offsets in bytes):
       //   0..9   serial
