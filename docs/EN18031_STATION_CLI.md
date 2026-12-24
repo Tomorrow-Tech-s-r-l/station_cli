@@ -203,14 +203,14 @@ installer (`amperry-os-update`), not here.
 
 ## CCK-3: release mirror (station-cli side of removing the fleet-wide GitHub token)
 
-**Status: prepared, not closed.** The self-assessment finding is that every
-station holds the same GitHub read token, which the installer writes to the
-station and hands to station-cli to read firmware releases and
-compatibility.json. This change does not remove that token. It gives
-station-cli a way to read the same releases without any credential, so the
-installer can stop writing the token once a mirror exists. Until a `mirror`
-is configured on stations the behaviour is exactly as before, and the finding
-stays open on any build that still receives the token.
+**Status (24 December 2026): done in development, not in production.** The
+finding is that every station holds the same GitHub read token. The installer
+on `development` no longer contains or writes that token: a station asks the
+station cloud, with its own id and password, for a mirror address that reads
+the releases for two hours, and hands it to station-cli as the `mirror` below.
+The finding stays open in the field until the cloud and the installer are in
+production, each station has deleted its old token file, and the shared token
+is revoked. Without a `mirror`, station-cli behaves exactly as before.
 
 What changed here:
 
@@ -232,8 +232,12 @@ Security properties that do not depend on the mirror:
   signed releases but cannot make an unsigned or re-signed image installable.
   The limits in "No version binding, no anti-rollback" apply to a mirror
   exactly as they do to GitHub.
-- **No credential reaches the mirror.** Covered by an end-to-end test against
-  a local HTTPS server with a (fake) token configured.
+- **The GitHub token never reaches the mirror.** Covered by an end-to-end test
+  against a local HTTPS server with a (fake) token configured.
+- **The address itself is a short-lived credential.** The station cloud's
+  mirror address contains a ticket valid for two hours. From 0.5.13 it is
+  removed from messages, reports and logs, and so are the signed addresses
+  GitHub redirects downloads to (`urlForDisplay`; `tests/fwu_http.test.js`).
 - **Old and new together.** A CLI that predates the key treats it as an
   unknown key (a warning) and keeps using GitHub with the token. Every tagged
   release that reads a configuration file (dev-v0.5.1 onwards) has this
@@ -257,10 +261,9 @@ Evidence:
   configuration with no error; the validator accepts nothing the published
   JSON Schema pattern refuses.
 
-Not covered here, and required before the finding can be closed: the mirror
-itself (bucket, publisher, what may be published), the installer writing
-`mirror` keys and no longer writing the token, and revoking the token once no
-fielded build needs it. Those are installer and owner steps.
+Not covered here, and required before the finding can be closed: the cloud and
+installer changes in production, and revoking the shared token once no fielded
+build needs it. Those are cloud, installer and owner steps.
 
 ## GEC-1: software bill of materials and known vulnerabilities
 
