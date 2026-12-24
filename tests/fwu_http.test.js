@@ -27,13 +27,16 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const {
+  httpGetBuffer,
   httpGetJson,
   httpDownloadToFile,
   HttpError,
   isGitHubApiHost,
   isRateLimited,
   retryAfterMs,
+  urlForDisplay,
 } = require("../dist/S1TTXX/fwu/http");
+const { compatFetcher } = require("../dist/compat/source");
 const { ensureImage, selectGithubCandidate, resolveCandidate } = require("../dist/S1TTXX/fwu/catalog");
 const { parseCompatibility } = require("../dist/compat/compatibility");
 const { installedSet } = require("../dist/S1TTXX/fwu/engine");
@@ -786,6 +789,52 @@ test("mirror: an image it serves without a valid signature is refused, like any 
     const opts = { channel: "stable", sources: {}, token: null, cliVersion: [0, 5, 0], cacheDir, cacheKeepPerKind: 2, warnings: [], releaseSigningKey: SIGNER.pubFile };
     await assert.rejects(ensureImage(candidate, opts), (e) => e.code === "SIGNATURE");
     assert.deepEqual(fs.readdirSync(cacheDir), [], "nothing is left in the cache");
+  } finally {
+    await s.close();
+  }
+});
+
+test("urlForDisplay hides a mirror's ticket and a signed query, and nothing else", () => {
+  assert.equal(
+    urlForDisplay("https://api.example.test/station/v1/releases/TICKET.part-2/repos/o/r/releases.json"),
+    "https://api.example.test/station/v1/releases/<redacted>/repos/o/r/releases.json"
+  );
+  assert.equal(urlForDisplay("https://cdn.example.test/a.bin?sig=SECRET&x=1"), "https://cdn.example.test/a.bin?<redacted>");
+  for (const plain of [
+    "https://api.github.com/repos/o/r/releases/tags/v1.0.0",
+    "https://mirror.example.test/v1/firmware/S1TTXX/releases.json",
+  ]) {
+    assert.equal(urlForDisplay(plain), plain);
+  }
+});
+
+test("mirror: its ticket is in no warning, error or report when it cannot be read", suite, async () => {
+  const s = await startServer((req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    const mirror = `${s.origin}/station/v1/releases/TICKET.abc/repos/o/r`;
+    const warnings = [];
+    const opts = { channel: "stable", sources: { interface: { provider: "github", repo: "o/r", mirror } }, token: null, cliVersion: [0, 5, 0], cacheDir: tmpDir(), cacheKeepPerKind: 2, warnings };
+    assert.equal(await resolveCandidate("interface", opts), null);
+
+    const compat = { repo: "o/r", tag: "current", asset: "compatibility.json", mirror };
+    const github = { getJson: async () => ({ assets: [] }), getBuffer: httpGetBuffer };
+    await assert.rejects(compatFetcher(github)(compat, null, { warnings }));
+
+    assert.equal(warnings.length, 2);
+    for (const w of warnings) {
+      assert.match(w, /releases\/<redacted>\/.*HTTP 404/);
+      assert.doesNotMatch(w, /TICKET/);
+    }
+    assert.ok(s.seen.every((r) => r.url.includes("TICKET.abc")), "the requests do carry it");
+
+    // Read well, the address ends up in the report's `location`.
+    const context = { warnings: [] };
+    const doc = fs.readFileSync(path.join(__dirname, "fixtures", "compat", "compatibility.computed.json"));
+    await compatFetcher({ ...github, getBuffer: async () => doc })(compat, null, context);
+    assert.doesNotMatch(context.location, /TICKET/);
   } finally {
     await s.close();
   }

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { httpGetBuffer, httpGetJson, HttpError } from "../S1TTXX/fwu/http";
+import { httpGetBuffer, httpGetJson, HttpError, urlForDisplay } from "../S1TTXX/fwu/http";
 import { Secret } from "../config/secret";
 import { CompatSourceConfig, compatMirrorUrl } from "../config/schema";
 import { CompatibilityDoc, parseCompatibility } from "./compatibility";
@@ -93,11 +93,11 @@ export function compatFetcher(http: CompatHttp = { getJson: httpGetJson, getBuff
         });
         const parsed = parseCompatibility(body.toString("utf8"));
         if (!parsed.doc) throw new Error(`not a valid compatibility.json: ${parsed.errors.slice(0, 3).join("; ")}`);
-        if (context) context.location = mirrorUrl;
+        if (context) context.location = urlForDisplay(mirrorUrl);
         return body;
       } catch (e) {
         context?.warnings.push(
-          `cannot read compatibility.json from the mirror ${mirrorUrl}: ` +
+          `cannot read compatibility.json from the mirror ${urlForDisplay(mirrorUrl)}: ` +
             `${e instanceof Error ? e.message : String(e)} — reading ${describe(source)} on GitHub instead`
         );
       }
