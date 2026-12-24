@@ -116,7 +116,8 @@ const MIRROR_URL_PATTERN = "^https://[^\\s/?#@]+(/[^\\s?#]*)?$";
  * Why `value` cannot be used as a mirror URL, or null when it can. A mirror
  * is public and read without credentials, so the URL must be plain HTTPS and
  * must not carry any (user:password@, query string): it is printed in
- * warnings and logs.
+ * warnings and logs. The ticket of a station cloud mirror is not printed
+ * (`urlForDisplay`).
  */
 export function mirrorUrlProblem(value: unknown): string | null {
   const rule = "must be an https:// URL without credentials or query string";

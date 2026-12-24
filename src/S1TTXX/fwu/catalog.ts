@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 
-import { httpGetJson, httpDownloadToFile, httpGetBuffer, HttpError } from "./http";
+import { httpGetJson, httpDownloadToFile, httpGetBuffer, HttpError, urlForDisplay } from "./http";
 import {
   Version,
   parseVersion,
@@ -323,13 +323,13 @@ export async function resolveCandidate(
       const why = e instanceof Error ? e.message : String(e);
       if (!opts.token) {
         opts.warnings.push(
-          `Cannot list ${repo} releases from the mirror ${mirrorUrl}: ${why} — no GitHub credential is ` +
+          `Cannot list ${repo} releases from the mirror ${urlForDisplay(mirrorUrl)}: ${why} — no GitHub credential is ` +
             `configured to fall back on, so no ${kind} firmware is offered this run.`
         );
         return null;
       }
       opts.warnings.push(
-        `Cannot list ${repo} releases from the mirror ${mirrorUrl}: ${why} — falling back to GitHub.`
+        `Cannot list ${repo} releases from the mirror ${urlForDisplay(mirrorUrl)}: ${why} — falling back to GitHub.`
       );
     }
     // Outside the try: only a listing that could not be read or is not one

@@ -60,6 +60,16 @@ function tokenValue(token: HttpOptions["token"]): string | null {
 
 type ResponseHeaders = Record<string, string | string[] | undefined>;
 
+/**
+ * `url` as it may appear in a message, a report or a log: without what lets
+ * its reader download with it. That is the query string (GitHub redirects a
+ * download to a signed URL) and the ticket in a station cloud release mirror's
+ * address (`…/v1/releases/<ticket>/…`), which works for two hours.
+ */
+export function urlForDisplay(url: string): string {
+  return url.replace(/\?.*$/s, "?<redacted>").replace(/(\/v1\/releases\/)[^/?#\s]+/g, "$1<redacted>");
+}
+
 export class HttpError extends Error {
   /** True when the answer is a throttle (429, or a 403 with rate-limit headers). */
   readonly rateLimited: boolean;
@@ -151,11 +161,11 @@ function request(
     try {
       parsed = new URL(url);
     } catch {
-      reject(new Error(`Malformed URL: ${url}`));
+      reject(new Error(`Malformed URL: ${urlForDisplay(url)}`));
       return;
     }
     if (parsed.protocol !== "https:") {
-      reject(new Error(`Refusing non-HTTPS firmware URL: ${url}`));
+      reject(new Error(`Refusing non-HTTPS firmware URL: ${urlForDisplay(url)}`));
       return;
     }
 
@@ -197,7 +207,7 @@ function request(
         if (status < 200 || status >= 300) {
           res.resume();
           const throttled = isRateLimited(status, res.headers) ? " (rate limited)" : "";
-          reject(new HttpError(`HTTP ${status} for ${url}${throttled}`, status, url, res.headers));
+          reject(new HttpError(`HTTP ${status} for ${urlForDisplay(url)}${throttled}`, status, url, res.headers));
           return;
         }
 
@@ -225,7 +235,7 @@ function request(
     );
 
     req.on("timeout", () => {
-      req.destroy(new Error(`Request timed out: ${url}`));
+      req.destroy(new Error(`Request timed out: ${urlForDisplay(url)}`));
     });
     req.on("error", reject);
   });
@@ -260,7 +270,7 @@ async function get(url: string, opts: HttpOptions, sink?: fs.WriteStream): Promi
     if (!opts.deadlineMs) return;
     timer = setTimeout(() => {
       expired = true;
-      reject(new Error(`Request exceeded ${Math.round(opts.deadlineMs! / 1000)}s deadline: ${url}`));
+      reject(new Error(`Request exceeded ${Math.round(opts.deadlineMs! / 1000)}s deadline: ${urlForDisplay(url)}`));
     }, opts.deadlineMs);
   });
 
