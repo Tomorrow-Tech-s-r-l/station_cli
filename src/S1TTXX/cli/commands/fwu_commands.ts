@@ -2,6 +2,7 @@ import { Command, Option } from "commander";
 
 import { logger } from "../../../utils/logger";
 import { selectPort } from "../../../utils/port_selector";
+import { errorMessage, thrownErrorCode } from "../../../utils/command_error";
 import { SerialService } from "../../services/serial";
 import {
   getModel,
@@ -201,7 +202,8 @@ async function runOnce(program: Command, opts: FwuOptions, phase: Phase): Promis
       "credentials cannot be passed as command-line flags — anything in argv is visible to every " +
         "user on this machine. Pipe them in instead, e.g. " +
         `echo '{"credentials":{"github":{"token":"…"}}}' | station-cli ${phase.name} --config-stdin, ` +
-        "or set STATION_CLI_GITHUB_TOKEN."
+        "or set STATION_CLI_GITHUB_TOKEN. (No credential is needed at all when the firmware " +
+        "sources and compat have a `mirror` configured.)"
     );
   }
 
@@ -267,6 +269,7 @@ async function runOnce(program: Command, opts: FwuOptions, phase: Phase): Promis
     compatCacheFile: compatCacheFile(fw),
     cacheDir: fw.cacheDir,
     cacheKeepPerKind: fw.cacheKeepPerKind,
+    releaseSigningKey: fw.releaseSigningKey,
     stateFile: fw.stateFile,
     apply: phase.apply,
     dryRun: opts.dryRun === true,
@@ -316,7 +319,8 @@ function emitFailure(error: unknown, trace: string | undefined): void {
     timestamp: new Date().toISOString(),
     trace: trace ?? null,
     stationModel: getModel(),
-    error: error instanceof Error ? error.message : String(error),
+    errorCode: thrownErrorCode(error),
+    error: errorMessage(error),
   };
   if (error instanceof UsageError && error.details.length) out.errors = error.details;
   if (error instanceof FirmwareLockHeldError) out.lock = { file: error.lockFile, ...error.info };
@@ -383,7 +387,7 @@ function withPlanningOptions(cmd: Command): Command {
   return cmd
     .option("--min-battery <percent>", "Minimum powerbank state of charge to flash it")
     .option("--max-targets <n>", "Cap how many devices one run may touch (0 = no cap)")
-    .option("--force", "Re-flash even devices already on the target version; overrides quarantine", false)
+    .option("--force", "Re-flash even devices already on the target version; overrides quarantine (never downgrades)", false)
     .option("--allow-downgrade", "Permit flashing an older release over a newer installed build", false)
     .option("--max-failures <n>", "Consecutive failures on one version before a device is quarantined");
 }

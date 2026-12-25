@@ -27,7 +27,15 @@ import {
   UpdatePlan,
 } from "./types";
 import { formatVersion, parseVersion, toHeaderWord, Version } from "./version";
-import { COMPONENT_OF, CatalogOptions, ensureImage, resolveCandidate } from "./catalog";
+import {
+  COMPONENT_OF,
+  CatalogOptions,
+  ensureImage,
+  resolveCandidate,
+  trustedKeysFor,
+  unsignedPermitted,
+} from "./catalog";
+import { SIGNATURE_SUFFIX, SignatureError, assertSigned } from "../../utils/release_signature";
 import {
   collectInventory,
   Inventory,
@@ -89,6 +97,12 @@ export interface EngineOptions {
   compatLoader?: () => Promise<CompatLoad>;
   cacheDir: string;
   cacheKeepPerKind: number;
+  /**
+   * Release-signing public key file (`firmware.releaseSigningKey`); the key
+   * packed into the executable is trusted too. Every image is verified
+   * against them before it is cached and again right before it is streamed.
+   */
+  releaseSigningKey?: string | null;
   stateFile: string;
   /** Flash. When false the engine stops after planning (`fw-plan`). */
   apply: boolean;
@@ -119,7 +133,12 @@ export interface EngineOptions {
   holdsLock: boolean;
 }
 
-/** The two catalog operations the engine needs. */
+/**
+ * The two catalog operations the engine needs. `ensure` returns an image whose
+ * authenticity it has established (the default catalog: its release
+ * signature); with the default catalog the engine re-verifies the signature on
+ * the bytes it streams.
+ */
 export interface CatalogPort {
   resolve(kind: TargetKind, opts: CatalogOptions): Promise<ReleaseCandidate | null>;
   ensure(candidate: ReleaseCandidate, opts: CatalogOptions): Promise<string>;
@@ -262,6 +281,8 @@ export async function runEngine(
     cacheKeepPerKind: opts.cacheKeepPerKind,
     warnings: catalogWarnings,
     releaseCache: new Map(),
+    releaseSigningKey: opts.releaseSigningKey ?? null,
+    log: opts.log,
   };
 
   for (const kind of opts.gates.kinds) sourceConfigured[kind] = !!opts.sources[kind];
@@ -600,9 +621,14 @@ export async function runEngine(
       });
     } else {
       report.summary.failed += 1;
-      recordFailure(state, item.target, toVersion);
       report.success = false;
-      if (item.target.kind === "interface") failedBoards.add(item.target.boardAddress);
+      // A refused signature never touched the device: it neither counts
+      // towards quarantine (a release signed later, or a key installed later,
+      // must be picked up at the next run) nor stops this board's packs.
+      if (result.error?.stage !== "SIGNATURE") {
+        recordFailure(state, item.target, toVersion);
+        if (item.target.kind === "interface") failedBoards.add(item.target.boardAddress);
+      }
       log.error(`update failed for ${item.label} → ${toVersion}`, {
         device: targetKey(item.target),
         stage: result.error?.stage,
@@ -777,13 +803,31 @@ async function reverifyPowerbank(
   return null;
 }
 
+/**
+ * The check the flash session runs on the exact bytes it streams: the
+ * image's release signature, cached next to it by ensureImage. An injected
+ * catalog (tests) owns verification itself, as the CatalogPort contract says;
+ * a `dir` image allowed unsigned by the dev-only override has none.
+ */
+function imageVerifier(
+  candidate: ReleaseCandidate,
+  catalogOpts: CatalogOptions,
+  opts: EngineOptions
+): ((image: Buffer, imagePath: string) => void) | undefined {
+  if (opts.catalog || unsignedPermitted(candidate, catalogOpts)) return undefined;
+  const label = `${candidate.assetName} (${candidate.tag})`;
+  return (image, imagePath) =>
+    assertSigned(image, `${imagePath}${SIGNATURE_SUFFIX}`, trustedKeysFor(catalogOpts), label);
+}
+
 /** One flash attempt of one target through its bootloader. */
 function flashOnce(
   service: SerialService,
   item: PlanItem,
   imagePath: string,
   headerVersion: number,
-  opts: EngineOptions
+  opts: EngineOptions,
+  verifyImage: ((image: Buffer, imagePath: string) => void) | undefined
 ) {
   return item.target.kind === "interface"
     ? runStationFirmwareUpdate(service, {
@@ -793,6 +837,7 @@ function flashOnce(
         verbose: opts.verbose,
         interChunkDelayMs: opts.interChunkDelayMs,
         dataResendBackoffMs: opts.dataResendBackoffMs,
+        verifyImage,
       })
     : runPbFirmwareUpdate(service, {
         boardAddress: item.target.boardAddress,
@@ -802,6 +847,7 @@ function flashOnce(
         verbose: opts.verbose,
         interChunkDelayMs: opts.interChunkDelayMs,
         dataResendBackoffMs: opts.dataResendBackoffMs,
+        verifyImage,
       });
 }
 
@@ -836,10 +882,14 @@ async function applyOne(
   try {
     imagePath = await (opts.catalog ?? githubCatalog).ensure(candidate, catalogOpts);
   } catch (e) {
-    result.error = { stage: "DOWNLOAD", message: e instanceof Error ? e.message : String(e) };
+    result.error = {
+      stage: e instanceof SignatureError ? "SIGNATURE" : "DOWNLOAD",
+      message: e instanceof Error ? e.message : String(e),
+    };
     result.durationMs = Date.now() - startedAt;
     return result;
   }
+  const verifyImage = imageVerifier(candidate, catalogOpts, opts);
 
   const headerVersion = toHeaderWord(candidate.version);
   const attempts = Math.max(1, opts.attemptsPerTarget);
@@ -861,7 +911,7 @@ async function applyOne(
     // kiosk got no report at all.
     let flash: Awaited<ReturnType<typeof runStationFirmwareUpdate>>;
     try {
-      flash = await flashOnce(service, item, imagePath, headerVersion, opts);
+      flash = await flashOnce(service, item, imagePath, headerVersion, opts, verifyImage);
     } catch (e) {
       result.error = {
         stage: "TRANSPORT",
@@ -885,6 +935,8 @@ async function applyOne(
 
     if (!flash.success) {
       result.error = flash.error ?? { stage: "UNKNOWN", message: "flash failed" };
+      // Refused before the device was touched; another attempt reads the same bytes.
+      if (result.error.stage === "SIGNATURE") break;
       if (attempt < attempts) await sleep(settle);
       continue;
     }

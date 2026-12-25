@@ -48,6 +48,8 @@ export interface InstalledTarget extends TargetRef {
   slot?: SlotCondition;
   /** Why the version could not be read, when `reachable` is false. */
   error: string | null;
+  /** Stable token for `error` (docs/ERROR_RESPONSES.md), when a request failed. */
+  errorCode?: string;
   /**
    * The application did not answer but the bootloader did: the device has no
    * valid application — the state an interrupted flash leaves behind — and is
@@ -111,6 +113,12 @@ export interface ReleaseCandidate {
   minCliVersion: Version | null;
   /** `sha256:<hex>` digest GitHub reports for the asset, when it reports one. */
   digest: string | null;
+  /**
+   * Where the detached Ed25519 signature `<asset>.sig` is downloaded from (an
+   * API URL, or `file://` for a `dir` source). Null/absent: the release
+   * publishes none, and ensureImage refuses the image (fail closed).
+   */
+  signatureUrl?: string | null;
   /**
    * The compatibility.json entry that made this release installable (GitHub
    * sources). Absent for a `dir` source, which uses the legacy metadata rule.

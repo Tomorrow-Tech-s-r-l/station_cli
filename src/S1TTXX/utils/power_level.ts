@@ -1,9 +1,14 @@
 import {
+  PB_STATUS_CHARGING,
   PB_STATUS_CUTOFF,
   LOW_VOLTAGE_THRESHOLD_MV,
   FULL_REST_VOLTAGE_MV,
 } from "../../utils/constants";
-import { BatteryChargeParams, isUnprovenFull } from "./battery_info";
+import {
+  BatteryChargeParams,
+  DEFAULT_CHARGE_PERCENT,
+  isUnprovenFull,
+} from "./battery_info";
 
 /**
  * Calculates the reported power level percentage. This is the number the
@@ -110,11 +115,18 @@ export function isUnderVoltage(
  *
  *   - a full claim nothing backs up (isUnprovenFull)            -> 0
  *   - a low-voltage pack (CUTOFF, or a known voltage < 12.0 V)  -> 0
+ *   - still taking charge, and no voltage to check it against    -> at most
+ *     DEFAULT_CHARGE_PERCENT. A pack that leaves CUTOFF resumes its counter
+ *     where it stopped (seen in the field: three packs back at 61% within
+ *     minutes of their first charge turn, with almost nothing in the cells),
+ *     and without a voltage nothing tells it apart from a pack that really
+ *     is at 61%. The pack is published at its counter level again as soon
+ *     as the charger finishes.
  *   - a known voltage under FULL_REST_VOLTAGE_MV                -> at most the
  *     share of the 12.0 V..16.0 V span that voltage covers
  *
  * It never raises a level, and a pack at or above FULL_REST_VOLTAGE_MV, or
- * one that reports no voltage and is not caught by the first rule, is
+ * one that reports no voltage and is not caught by the rules above, is
  * published exactly as before.
  *
  * @param counterLevel Level from calculatePowerLevel, 0..100.
@@ -129,6 +141,9 @@ export function reportedPowerLevel(
   const mv = packVoltageMv ?? 0;
   if (isUnprovenFull(info, mv)) return 0;
   if (isLowVoltage(info?.status, mv)) return 0;
+  if (mv <= 0 && info?.status === PB_STATUS_CHARGING) {
+    return Math.min(counterLevel, DEFAULT_CHARGE_PERCENT);
+  }
   if (mv > 0 && mv < FULL_REST_VOLTAGE_MV) {
     const ceiling = Math.trunc(
       (100 * (mv - LOW_VOLTAGE_THRESHOLD_MV)) /

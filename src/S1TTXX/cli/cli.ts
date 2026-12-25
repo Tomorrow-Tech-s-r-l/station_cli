@@ -1,4 +1,7 @@
-import { Command } from "commander";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import { Command, InvalidArgumentError } from "commander";
 import {
   MAXIMUM_POWER_LEVEL,
   MAXIMUM_SLOT_ADDRESS,
@@ -21,15 +24,38 @@ import {
   SlotsInfo,
 } from "../protocol/types";
 import { debug } from "../../utils/debug";
+import {
+  errorMessage,
+  logThrown,
+  thrownErrorCode,
+  thrownFailure,
+} from "../../utils/command_error";
+import { LinkError } from "../../utils/link_error";
 import { selectPort } from "../../utils/port_selector";
 import { isNoRetryMode } from "../../utils/test_modes";
-import { getStatusMessage, getStatusCode } from "../utils/status";
+import {
+  deviceOutcome,
+  getStatusCode,
+  getStatusMessage,
+  malformedResponse,
+} from "../utils/status";
 import {
   calculatePowerLevel,
   isLowVoltage,
   reportedPowerLevel,
 } from "../utils/power_level";
 import { selectChargingSlot } from "../utils/charge_schedule";
+import {
+  RestingVoltage,
+  REST_RECORD_KEEP_MS,
+  RestStore,
+  loadRestStore,
+  nextRestRecord,
+  rearmBlocked,
+  restKey,
+  restingVoltage,
+  saveRestStore,
+} from "../utils/rest_voltage";
 import {
   defaultBatteryParams,
   isBatteryInfoValid,
@@ -67,6 +93,7 @@ import { FwuExitCommand } from "./commands/fwu_exit";
 import { PbFirmwareCommand } from "./commands/pb_firmware";
 import { registerFwuCommands, withFirmwareLock } from "./commands/fwu_commands";
 import { resolveImageVersion } from "../fwu/image_version";
+import { manualImageVerifier } from "../fwu/manual_image";
 import {
   cliInputValidatorEnable,
   cliInputValidatorIndex,
@@ -89,6 +116,49 @@ interface CommandOptions {
   appVersion?: string;
   verbose?: boolean;
   interChunkDelay?: string;
+  allowUnsigned?: boolean;
+}
+
+/** Open the station's serial port: --port, STATION_CLI_PORT or auto-detect. */
+async function openStation(): Promise<SerialService> {
+  const service = new SerialService(await selectPort());
+  await service.connect();
+  return service;
+}
+
+/**
+ * The fields a command decoded from an accepted reply. A reply too short to
+ * decode is left as raw bytes by the command, so it does not parse here.
+ */
+function decodeReply(data: Buffer): any {
+  try {
+    return JSON.parse(data.toString());
+  } catch {
+    throw new LinkError(
+      "INVALID_RESPONSE",
+      `The board accepted the request but its answer is incomplete (${data.length} byte(s) of data)`
+    );
+  }
+}
+
+/**
+ * End a command that threw: print its JSON result and exit 1. `context` holds
+ * the fields saying what the command was about (slot, board, ...).
+ */
+function exitWithFailure(
+  error: unknown,
+  startTime: number,
+  context: Record<string, unknown>
+): never {
+  const result = {
+    success: false,
+    executionTimeMs: Date.now() - startTime,
+    timestamp: new Date().toISOString(),
+    ...context,
+    ...thrownFailure(error),
+  };
+  logger.log(JSON.stringify(result, null, 2));
+  process.exit(1);
 }
 
 /**
@@ -111,6 +181,7 @@ interface CommandOptions {
  *   - `boardAddress`, `slotInBoard` (number) — decoded board/slot position
  *   - `chargeDisabledBeforeUnlock` (boolean) — true if charge-off was confirmed
  *     before ejecting; false if the unlock proceeded without that guarantee
+ *   - `errorCode` (string | null) — stable token, see utils/command_error.ts
  *   - `error` ({ code, message } | null) — populated when `success` is false
  *
  * The `chargeDisabledBeforeUnlock` field is additive; consumers that don't read
@@ -119,9 +190,7 @@ interface CommandOptions {
 export async function runS1TTXXUnlock(index: number): Promise<void> {
   const startTime = Date.now();
   try {
-    const port = await selectPort();
-    const service = new SerialService(port);
-    await service.connect();
+    const service = await openStation();
 
     // Make-before-break: disable charging on THIS slot and let the charge FET
     // open / current decay before firing the eject solenoid. Breaking the pogo
@@ -157,9 +226,7 @@ export async function runS1TTXXUnlock(index: number): Promise<void> {
     } catch (chargeError) {
       logger.error(
         `Warning: charge-disable command failed before unlock on slot ${index}: ` +
-          `${
-            chargeError instanceof Error ? chargeError.message : "unknown error"
-          }. Proceeding with unlock.`
+          `${errorMessage(chargeError)}. Proceeding with unlock.`
       );
     }
 
@@ -177,42 +244,18 @@ export async function runS1TTXXUnlock(index: number): Promise<void> {
       boardAddress: Math.floor((index - 1) / 6),
       slotInBoard: (index - 1) % 6,
       chargeDisabledBeforeUnlock,
-      // Additive stable token (null on success); older consumers ignore it and
-      // can still read `error.code`/`error.message`.
-      errorCode: response.success ? null : getStatusCode(response.status),
-      error: response.success
-        ? null
-        : {
-            code: response.status,
-            message: getStatusMessage(response.status),
-          },
+      ...deviceOutcome(response),
     };
 
     logger.log(JSON.stringify(result, null, 2));
 
     await service.disconnect();
   } catch (error) {
-    const endTime = Date.now();
-    const executionTime = endTime - startTime;
-
-    const result = {
-      success: false,
-      executionTimeMs: executionTime,
-      timestamp: new Date().toISOString(),
+    exitWithFailure(error, startTime, {
       slotIndex: index,
       boardAddress: Math.floor((index - 1) / 6),
       slotInBoard: (index - 1) % 6,
-      // Additive stable token for a thrown failure (e.g. no serial port, connect
-      // failure) — distinct from a device-reported protocol status.
-      errorCode: "EXCEPTION",
-      error: {
-        code: -1,
-        message: error instanceof Error ? error.message : "Unknown error",
-      },
-    };
-
-    logger.log(JSON.stringify(result, null, 2));
-    process.exit(1);
+    });
   }
 }
 
@@ -262,14 +305,19 @@ export async function runS1TTXXSlots(
     const slots: SlotsInfo[] = [];
     const errors: SlotErrorInfo[] = [];
 
-    const port = await selectPort();
-    const service = new SerialService(port);
-    await service.connect();
+    const service = await openStation();
 
     const command = new SlotsCommand(service);
     const statusCommand = new StatusCommand(service);
     const chargeCommand = new ChargeCommand(service);
     const setBatteryInfoCommand = new SetBatteryInfoCommand(service);
+
+    // What the last scan armed, and each pack's last voltage with its charger
+    // off: a reading taken on an armed pack may be the charger rail, not the
+    // cells (see rest_voltage.ts).
+    const restStore = loadRestStore();
+    const nextRestStore: RestStore = {};
+    const seenKeys = new Set<string>();
 
     for (let i = 0; i <= getMaximumBoardAddress(); i++) {
       try {
@@ -277,7 +325,7 @@ export async function runS1TTXXSlots(
 
         if (response.success) {
           try {
-            const slotsInfo = JSON.parse(response.data.toString());
+            const slotsInfo = decodeReply(response.data);
             debug.success("Slots status: ", slotsInfo);
 
             // Phase 1: Collect slot information for this board
@@ -288,6 +336,9 @@ export async function runS1TTXXSlots(
               powerLevel: number;
               packVoltageMv: number;
               needsCharging: boolean;
+              holdOff: boolean;
+              rearmBlocked: boolean;
+              resting: RestingVoltage | null;
             }> = [];
 
             for (let j = 0; j <= MAXIMUM_SLOT_ADDRESS; j++) {
@@ -296,6 +347,7 @@ export async function runS1TTXXSlots(
               let powerLevel = 0;
               let packVoltageMv = 0;
               let needsCharging = false;
+              let resting: RestingVoltage | null = null;
 
               if (isPowerbankPresent) {
                 // Retry the read before giving up on the slot. A slot whose
@@ -316,7 +368,7 @@ export async function runS1TTXXSlots(
                 try {
                   const statusResponse = await statusCommand.execute(i, j);
                   if (statusResponse.success) {
-                    powerBankInfo = JSON.parse(statusResponse.data.toString());
+                    powerBankInfo = decodeReply(statusResponse.data);
 
                     if (!isBatteryInfoValid(powerBankInfo)) {
                       // Look twice before rewriting anything. A real fault is
@@ -380,7 +432,13 @@ export async function runS1TTXXSlots(
                       parseInt(powerBankInfo?.totalCharge) || 0;
                     const cutoffCharge =
                       parseInt(powerBankInfo?.cutoffCharge) || 0;
-                    packVoltageMv = powerBankInfo?.packVoltageMv ?? 0;
+                    resting = restingVoltage(
+                      powerBankInfo?.packVoltageMv,
+                      powerBankInfo?.status,
+                      restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
+                      startTime
+                    );
+                    packVoltageMv = resting.mv;
 
                     powerLevel = calculatePowerLevel(
                       currentCharge,
@@ -395,6 +453,7 @@ export async function runS1TTXXSlots(
                       boardAddress: i,
                       slotIndex: j,
                       error: SlotError.STATUS_COMMAND_FAILED,
+                      errorCode: getStatusCode(statusResponse.status),
                       message: getStatusMessage(statusResponse.status),
                     });
                   }
@@ -405,8 +464,8 @@ export async function runS1TTXXSlots(
                       boardAddress: i,
                       slotIndex: j,
                       error: SlotError.CONNECTION_ERROR,
-                      message:
-                        error instanceof Error ? error.message : "Unknown error",
+                      errorCode: thrownErrorCode(error),
+                      message: errorMessage(error),
                     });
                   }
                 }
@@ -420,6 +479,14 @@ export async function runS1TTXXSlots(
                 powerLevel,
                 packVoltageMv,
                 needsCharging,
+                holdOff: resting?.holdOff ?? false,
+                rearmBlocked:
+                  powerBankInfo !== null &&
+                  rearmBlocked(
+                    restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
+                    startTime
+                  ),
+                resting,
               });
             }
 
@@ -438,6 +505,18 @@ export async function runS1TTXXSlots(
                 await chargeCommand.execute(
                   mapBoardToSlot(i, slot.slotIndex),
                   shouldCharge
+                );
+              }
+
+              const serial = slot.powerBankInfo?.serial;
+              if (serial && slot.resting) {
+                const key = restKey(mapBoardToSlot(i, slot.slotIndex), serial);
+                seenKeys.add(key);
+                nextRestStore[key] = nextRestRecord(
+                  slot.resting,
+                  restStore[key],
+                  shouldCharge,
+                  startTime
                 );
               }
 
@@ -495,9 +574,10 @@ export async function runS1TTXXSlots(
               boardAddress: i,
               slotIndex: -1,
               error: SlotError.INVALID_RESPONSE,
+              errorCode: thrownErrorCode(error),
               message:
                 "Failed to parse slots info response: " +
-                (error instanceof Error ? error.message : "Unknown error"),
+                errorMessage(error),
             });
           }
         } else {
@@ -506,26 +586,39 @@ export async function runS1TTXXSlots(
             boardAddress: i,
             slotIndex: -1,
             error: SlotError.SLOTS_COMMAND_FAILED,
+            errorCode: getStatusCode(response.status),
             message: getStatusMessage(response.status),
           });
         }
       } catch (error) {
         // Handle timeout or connection errors for this board
         // Log the error and continue to the next board
-        const errorMessage =
-          error instanceof Error ? error.message : "Unknown error";
+        const reason = errorMessage(error);
         errors.push({
           index: -1,
           boardAddress: i,
           slotIndex: -1,
           error: SlotError.CONNECTION_ERROR,
-          message: `Board ${i} not responding: ${errorMessage}`,
+          errorCode: thrownErrorCode(error),
+          message: `Board ${i} not responding: ${reason}`,
         });
-        logger.error(`Error communicating with board ${i}: ${errorMessage}`);
+        logger.error(`Error communicating with board ${i}: ${reason}`);
         // Continue to next board
         continue;
       }
     }
+
+    // Packs this scan could not read (a board that did not answer) keep their
+    // record for a day; a pack that has left the station is then forgotten.
+    for (const [key, record] of Object.entries(restStore)) {
+      if (
+        !seenKeys.has(key) &&
+        startTime - record.restAtMs < REST_RECORD_KEEP_MS
+      ) {
+        nextRestStore[key] = record;
+      }
+    }
+    saveRestStore(nextRestStore);
 
     const endTime = Date.now();
     const executionTime = endTime - startTime;
@@ -543,8 +636,10 @@ export async function runS1TTXXSlots(
 
     await service.disconnect();
   } catch (error) {
-    logger.error("Error:", error);
-    process.exit(1);
+    // Callers read the reason from stderr as well; `slots` is left out so an
+    // aborted scan cannot be mistaken for an empty station.
+    logThrown(error);
+    exitWithFailure(error, startTime, { chargingEnabled });
   }
 }
 
@@ -570,9 +665,7 @@ export function registerS1TTXXCommands(program: Command): void {
     .action(async (options: CommandOptions) => {
       const startTime = Date.now();
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new StatusCommand(service);
         const slotsCommand = new SlotsCommand(service);
@@ -583,11 +676,13 @@ export function registerS1TTXXCommands(program: Command): void {
         const slotsResp = await slotsCommand.execute(slotMapping.boardAddress);
 
         if (!slotsResp.success) {
-          let error = {
+          const error = {
+            success: false,
             index: parseInt(options.index),
             boardAddress: slotMapping.boardAddress,
             slotIndex: slotMapping.slotInBoard,
             error: SlotError.SLOTS_COMMAND_FAILED,
+            errorCode: getStatusCode(slotsResp.status),
             message: getStatusMessage(slotsResp.status),
           };
           logger.log(JSON.stringify(error, null, 2));
@@ -599,7 +694,7 @@ export function registerS1TTXXCommands(program: Command): void {
           // bitmap here, which made the two commands disagree about the same
           // slot: a station that sets the fill bit on an empty slot produced
           // `state: "empty"` with `isPowerbankPresent: true` in one object.
-          const slotsInfo = JSON.parse(slotsResp.data.toString());
+          const slotsInfo = decodeReply(slotsResp.data);
           isAvailable =
             slotsInfo.lockedSlots[slotMapping.slotInBoard] == SLOT_LOCKED;
           const isPowerbankPresent = isAvailable;
@@ -612,6 +707,7 @@ export function registerS1TTXXCommands(program: Command): void {
               success: true,
               executionTimeMs: executionTime,
               timestamp: new Date().toISOString(),
+              errorCode: null,
               slot: {
                 powerBank: null,
                 isPowerbankPresent,
@@ -633,15 +729,23 @@ export function registerS1TTXXCommands(program: Command): void {
             );
 
             if (response.success) {
-              const powerBankInfo = JSON.parse(response.data.toString());
+              const powerBankInfo = decodeReply(response.data);
               const powerLevel = calculatePowerLevel(
                 powerBankInfo?.currentCharge,
                 powerBankInfo?.totalCharge,
                 powerBankInfo?.cutoffCharge
               );
-              const packVoltageMv = powerBankInfo?.packVoltageMv ?? 0;
-              // Same rule as `slots`, so the two commands never disagree
-              // about one pack.
+              // Same rules as `slots`, so the two commands never disagree
+              // about one pack: a pack `slots` left armed is judged on its
+              // last voltage with the charger off. Read-only here.
+              const packVoltageMv = restingVoltage(
+                powerBankInfo?.packVoltageMv,
+                powerBankInfo?.status,
+                loadRestStore()[
+                  restKey(parseInt(options.index), powerBankInfo?.serial)
+                ],
+                startTime
+              ).mv;
               const chargeUnproven = isUnprovenFull(
                 powerBankInfo,
                 packVoltageMv
@@ -654,6 +758,7 @@ export function registerS1TTXXCommands(program: Command): void {
                 success: response.success,
                 executionTimeMs: executionTime,
                 timestamp: new Date().toISOString(),
+                errorCode: null,
                 slot: {
                   powerBank: {
                     id: powerBankInfo?.serial,
@@ -702,10 +807,7 @@ export function registerS1TTXXCommands(program: Command): void {
                 boardAddress: slotMapping.boardAddress,
                 slotInBoard: slotMapping.slotInBoard,
                 isEmpty: !isAvailable,
-                error: {
-                  code: response.status,
-                  message: getStatusMessage(response.status),
-                },
+                ...deviceOutcome(response),
               };
 
               logger.log(JSON.stringify(result, null, 2));
@@ -721,25 +823,12 @@ export function registerS1TTXXCommands(program: Command): void {
           }
         }
       } catch (error) {
-        const endTime = Date.now();
-        const executionTime = endTime - startTime;
-
         const slotMapping = mapSlotToBoard(parseInt(options.index));
-        const result = {
-          success: false,
-          executionTimeMs: executionTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: parseInt(options.index),
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -760,9 +849,7 @@ export function registerS1TTXXCommands(program: Command): void {
     .action(async (options: CommandOptions) => {
       const startTime = Date.now();
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new ChargeCommand(service);
         const response = await command.execute(
@@ -781,37 +868,19 @@ export function registerS1TTXXCommands(program: Command): void {
           boardAddress: Math.floor((parseInt(options.index) - 1) / 6),
           slotInBoard: (parseInt(options.index) - 1) % 6,
           chargingEnabled: options.enable === "true" ? true : false,
-          error: response.success
-            ? null
-            : {
-                code: response.status,
-                message: getStatusMessage(response.status),
-              },
+          ...deviceOutcome(response),
         };
 
         logger.log(JSON.stringify(result, null, 2));
 
         await service.disconnect();
       } catch (error) {
-        const endTime = Date.now();
-        const executionTime = endTime - startTime;
-
-        const result = {
-          success: false,
-          executionTimeMs: executionTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: parseInt(options.index),
           boardAddress: Math.floor((parseInt(options.index) - 1) / 6),
           slotInBoard: (parseInt(options.index) - 1) % 6,
           chargingEnabled: !!options.enable,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -829,7 +898,7 @@ export function registerS1TTXXCommands(program: Command): void {
       "Powerbank serial number (exactly 10 characters)",
       (value: string) => {
         if (value.length !== 10) {
-          throw new Error("Serial number must be exactly 10 characters");
+          throw new InvalidArgumentError("Serial number must be exactly 10 characters");
         }
         return value;
       }
@@ -840,7 +909,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Total charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Total charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -851,7 +920,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Current charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Current charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -862,7 +931,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const charge = parseInt(value);
         if (isNaN(charge) || charge < 0 || charge > 65535) {
-          throw new Error("Cutoff charge must be between 0 and 65535 mAh");
+          throw new InvalidArgumentError("Cutoff charge must be between 0 and 65535 mAh");
         }
         return value;
       }
@@ -873,7 +942,7 @@ export function registerS1TTXXCommands(program: Command): void {
       (value: string) => {
         const cycles = parseInt(value);
         if (isNaN(cycles) || cycles < 0 || cycles > 65535) {
-          throw new Error("Cycles must be between 0 and 65535");
+          throw new InvalidArgumentError("Cycles must be between 0 and 65535");
         }
         return value;
       }
@@ -896,9 +965,7 @@ export function registerS1TTXXCommands(program: Command): void {
         const optionalInt = (value: string | undefined): number | undefined =>
           value === undefined ? undefined : parseInt(value);
 
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const slotMapping = mapSlotToBoard(parseInt(options.index));
         const command = new InitializePowerbankCommand(service);
@@ -937,6 +1004,7 @@ export function registerS1TTXXCommands(program: Command): void {
             slotIndex: parseInt(options.index),
             boardAddress: slotMapping.boardAddress,
             slotInBoard: slotMapping.slotInBoard,
+            errorCode: null,
             verified: verified !== null,
             verificationError: outcome?.verificationError ?? null,
             powerbank: {
@@ -969,10 +1037,7 @@ export function registerS1TTXXCommands(program: Command): void {
             batteryInfoWritten: outcome?.batteryInfoWritten ?? null,
             powerbankInfoWritten: outcome?.powerbankInfoWritten ?? null,
             requested,
-            error: {
-              code: response.status,
-              message: getStatusMessage(response.status),
-            },
+            ...deviceOutcome(response),
           };
           logger.log(JSON.stringify(result, null, 2));
           process.exit(1);
@@ -980,32 +1045,19 @@ export function registerS1TTXXCommands(program: Command): void {
 
         await service.disconnect();
       } catch (error) {
-        const endTime = Date.now();
-        const executionTime = endTime - startTime;
-
         const slotMapping = mapSlotToBoard(parseInt(options.index));
         // A refused request never reached the pack, so it can be reported as
         // untouched. Anything else failed mid-flight, where the pack's state is
         // genuinely unknown (null) — which is not the same as unchanged.
         const refusedBeforeWriting = error instanceof NothingWrittenError;
-        const result = {
-          success: false,
-          executionTimeMs: executionTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: parseInt(options.index),
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
           failedStage: refusedBeforeWriting ? "validation" : null,
           batteryInfoWritten: refusedBeforeWriting ? false : null,
           powerbankInfoWritten: refusedBeforeWriting ? false : null,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -1018,9 +1070,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const response = await service.sendMessage({
           boardAddress,
@@ -1044,6 +1094,9 @@ export function registerS1TTXXCommands(program: Command): void {
           name: "S1TTXX-firmware",
           version,
           status,
+          ...(status === 0 && !success
+            ? malformedResponse(status, "The board returned an empty version")
+            : deviceOutcome({ success, status })),
         };
         logger.log(JSON.stringify(out, null, 2));
 
@@ -1052,19 +1105,7 @@ export function registerS1TTXXCommands(program: Command): void {
           process.exit(1);
         }
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          boardAddress,
-          name: "S1TTXX-firmware",
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress, name: "S1TTXX-firmware" });
       }
     });
 
@@ -1089,9 +1130,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const index = parseInt(options.index);
       const slotMapping = mapSlotToBoard(index);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const r = await new PbFirmwareCommand(service).execute(
           slotMapping.boardAddress,
@@ -1106,6 +1145,9 @@ export function registerS1TTXXCommands(program: Command): void {
           name: r.info?.name ?? null,
           version: r.info?.version ?? null,
           status: r.status,
+          ...(r.status === 0 && !r.success
+            ? malformedResponse(r.status, "Malformed powerbank version payload")
+            : deviceOutcome(r)),
         };
         logger.log(JSON.stringify(out, null, 2));
 
@@ -1114,20 +1156,11 @@ export function registerS1TTXXCommands(program: Command): void {
           process.exit(1);
         }
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -1140,9 +1173,7 @@ export function registerS1TTXXCommands(program: Command): void {
     .option("--reset", "Clear counters after reading", false)
     .action(async (options: CommandOptions & { reset?: boolean }) => {
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new PbLinkStatsCommand(service);
         const response = await command.execute(
@@ -1184,7 +1215,7 @@ export function registerS1TTXXCommands(program: Command): void {
 
         await service.disconnect();
       } catch (error) {
-        logger.error("Error:", error);
+        logThrown(error);
         process.exit(1);
       }
     });
@@ -1213,8 +1244,7 @@ export function registerS1TTXXCommands(program: Command): void {
         }
       }
       try {
-        const service = new SerialService(await selectPort());
-        await service.connect();
+        const service = await openStation();
         let result = await service.linkAttempts(boardAddress, set);
         if (result !== null && options.reset && result[0] !== result[1]) {
           result = await service.linkAttempts(boardAddress, result[1]);
@@ -1229,31 +1259,19 @@ export function registerS1TTXXCommands(program: Command): void {
           defaultAttempts: result ? result[1] : null,
           ...(result === null
             ? {
+                errorCode: "NOT_SUPPORTED",
                 error: {
                   code: -1,
                   message:
                     "Not supported by this station firmware (it lacks host opcode 0x54, pb-link-attempts)",
                 },
               }
-            : {}),
+            : { errorCode: null, error: null }),
         };
         logger.log(JSON.stringify(out, null, 2));
         if (result === null) process.exit(1);
       } catch (error) {
-        logger.log(
-          JSON.stringify(
-            {
-              success: false,
-              executionTimeMs: Date.now() - startTime,
-              timestamp: new Date().toISOString(),
-              boardAddress,
-              error: { code: -1, message: error instanceof Error ? error.message : "Unknown error" },
-            },
-            null,
-            2
-          )
-        );
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress });
       }
     });
 
@@ -1266,9 +1284,7 @@ export function registerS1TTXXCommands(program: Command): void {
     .option("--reset", "Clear counters after reading and flush to flash", false)
     .action(async (options: CommandOptions & { reset?: boolean }) => {
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new StatsCommand(service);
         const response = await command.execute(
@@ -1293,7 +1309,7 @@ export function registerS1TTXXCommands(program: Command): void {
 
         await service.disconnect();
       } catch (error) {
-        logger.error("Error:", error);
+        logThrown(error);
         process.exit(1);
       }
     });
@@ -1326,9 +1342,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const index = parseInt(options.index);
       const slotMapping = mapSlotToBoard(index);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new PbEnterBootCommand(service);
         const response = await command.execute(
@@ -1343,31 +1357,17 @@ export function registerS1TTXXCommands(program: Command): void {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: response.success
-            ? null
-            : {
-                code: response.status,
-                message: getStatusMessage(response.status),
-              },
+          ...deviceOutcome(response),
         };
         logger.log(JSON.stringify(result, null, 2));
 
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -1386,9 +1386,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const index = parseInt(options.index);
       const slotMapping = mapSlotToBoard(index);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new PbFwuHelloCommand(service);
         const response = await command.execute(
@@ -1414,34 +1412,19 @@ export function registerS1TTXXCommands(program: Command): void {
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
           bootloader,
-          error:
-            response.success && bootloader !== null
-              ? null
-              : {
-                  code: response.status,
-                  message: !response.success
-                    ? getStatusMessage(response.status)
-                    : "Malformed PB_FWU_HELLO response payload",
-                },
+          ...(response.success && bootloader === null
+            ? malformedResponse(response.status, "Malformed PB_FWU_HELLO response payload")
+            : deviceOutcome(response)),
         };
         logger.log(JSON.stringify(result, null, 2));
 
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 
@@ -1476,6 +1459,11 @@ export function registerS1TTXXCommands(program: Command): void {
       "Extra wait between consecutive PB_FWU_DATA chunks. The station inserts ~50 ms after every command on its own — this knob is for situations where that's not enough breathing room for the BL's half-duplex direction-switch to settle. Default 0.",
       "0"
     )
+    .option(
+      "--allow-unsigned",
+      "DEV ONLY: flash an image that has no <image>.sig next to it (a bench/SWD build never published). Printed and logged every time. Without it the image must carry its release signature and verify against the release-signing key.",
+      false
+    )
     .action(
       async (
         options: CommandOptions & {
@@ -1483,6 +1471,7 @@ export function registerS1TTXXCommands(program: Command): void {
           appVersion?: string;
           verbose?: boolean;
           interChunkDelay?: string;
+          allowUnsigned?: boolean;
         }
       ) => {
         const startTime = Date.now();
@@ -1495,10 +1484,15 @@ export function registerS1TTXXCommands(program: Command): void {
           const imageVersion = resolveImageVersion(options.image, options.appVersion);
           const version = imageVersion.word;
           const interChunkDelayMs = parseInt(options.interChunkDelay ?? "0", 10);
+          // Refuse an unauthenticated image before the port is even opened;
+          // the session checks the streamed bytes again.
+          const verifyImage = await manualImageVerifier({
+            command: "pb-firmware-update",
+            allowUnsigned: options.allowUnsigned === true,
+          });
+          verifyImage(fs.readFileSync(path.resolve(options.image)), path.resolve(options.image));
 
-          const port = await selectPort();
-          const service = new SerialService(port);
-          await service.connect();
+          const service = await openStation();
 
           // Held for the flash so the kiosk app stands down instead of
           // killing this process when it finds the serial port busy.
@@ -1510,6 +1504,7 @@ export function registerS1TTXXCommands(program: Command): void {
               version,
               verbose: options.verbose === true,
               interChunkDelayMs,
+              verifyImage,
             })
           );
 
@@ -1531,6 +1526,7 @@ export function registerS1TTXXCommands(program: Command): void {
             retries: r.retries,
             durationMs: r.durationMs,
             bootloader: r.blInfo,
+            errorCode: r.success ? null : "FWU_FAILED",
             error: r.error,
           };
           logger.log(JSON.stringify(out, null, 2));
@@ -1540,20 +1536,11 @@ export function registerS1TTXXCommands(program: Command): void {
             process.exit(1);
           }
         } catch (error) {
-          const result = {
-            success: false,
-            executionTimeMs: Date.now() - startTime,
-            timestamp: new Date().toISOString(),
+          exitWithFailure(error, startTime, {
             slotIndex: index,
             boardAddress: slotMapping.boardAddress,
             slotInBoard: slotMapping.slotInBoard,
-            error: {
-              code: -1,
-              message: error instanceof Error ? error.message : "Unknown error",
-            },
-          };
-          logger.log(JSON.stringify(result, null, 2));
-          process.exit(1);
+          });
         }
       }
     );
@@ -1583,9 +1570,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const response = await new FwuEnterCommand(service).execute(boardAddress);
 
@@ -1594,25 +1579,12 @@ export function registerS1TTXXCommands(program: Command): void {
           executionTimeMs: Date.now() - startTime,
           timestamp: new Date().toISOString(),
           boardAddress,
-          error: response.success
-            ? null
-            : { code: response.status, message: getStatusMessage(response.status) },
+          ...deviceOutcome(response),
         };
         logger.log(JSON.stringify(result, null, 2));
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          boardAddress,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress });
       }
     });
 
@@ -1629,9 +1601,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const response = await new FwuHelloCommand(service).execute(boardAddress);
 
@@ -1650,31 +1620,14 @@ export function registerS1TTXXCommands(program: Command): void {
           timestamp: new Date().toISOString(),
           boardAddress,
           bootloader,
-          error:
-            response.success && bootloader !== null
-              ? null
-              : {
-                  code: response.status,
-                  message: !response.success
-                    ? getStatusMessage(response.status)
-                    : "Malformed FWU_HELLO response payload",
-                },
+          ...(response.success && bootloader === null
+            ? malformedResponse(response.status, "Malformed FWU_HELLO response payload")
+            : deviceOutcome(response)),
         };
         logger.log(JSON.stringify(result, null, 2));
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          boardAddress,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress });
       }
     });
 
@@ -1691,9 +1644,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const response = await new FwuExitCommand(service).execute(boardAddress);
 
@@ -1702,25 +1653,12 @@ export function registerS1TTXXCommands(program: Command): void {
           executionTimeMs: Date.now() - startTime,
           timestamp: new Date().toISOString(),
           boardAddress,
-          error: response.success
-            ? null
-            : { code: response.status, message: getStatusMessage(response.status) },
+          ...deviceOutcome(response),
         };
         logger.log(JSON.stringify(result, null, 2));
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          boardAddress,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress });
       }
     });
 
@@ -1751,6 +1689,11 @@ export function registerS1TTXXCommands(program: Command): void {
       "Extra wait between consecutive FWU_DATA chunks. The transport already inserts 50 ms after each frame; bump this for slow links. Default 0.",
       "0"
     )
+    .option(
+      "--allow-unsigned",
+      "DEV ONLY: flash an image that has no <image>.sig next to it (a bench/SWD build never published). Printed and logged every time. Without it the image must carry its release signature and verify against the release-signing key.",
+      false
+    )
     .action(async (options: CommandOptions) => {
       const startTime = Date.now();
       const boardAddress = parseInt(options.board);
@@ -1761,10 +1704,15 @@ export function registerS1TTXXCommands(program: Command): void {
         const imageVersion = resolveImageVersion(options.image, options.appVersion);
         const version = imageVersion.word;
         const interChunkDelayMs = parseInt(options.interChunkDelay ?? "0", 10);
+        // Refuse an unauthenticated image before the port is even opened;
+        // the session checks the streamed bytes again.
+        const verifyImage = await manualImageVerifier({
+          command: "firmware-update",
+          allowUnsigned: options.allowUnsigned === true,
+        });
+        verifyImage(fs.readFileSync(path.resolve(options.image)), path.resolve(options.image));
 
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         // Held for the flash so the kiosk app stands down instead of
         // killing this process when it finds the serial port busy.
@@ -1775,6 +1723,7 @@ export function registerS1TTXXCommands(program: Command): void {
             version,
             verbose: options.verbose === true,
             interChunkDelayMs,
+            verifyImage,
           })
         );
 
@@ -1794,6 +1743,7 @@ export function registerS1TTXXCommands(program: Command): void {
           retries: r.retries,
           durationMs: r.durationMs,
           bootloader: r.blInfo,
+          errorCode: r.success ? null : "FWU_FAILED",
           error: r.error,
         };
         logger.log(JSON.stringify(out, null, 2));
@@ -1803,18 +1753,7 @@ export function registerS1TTXXCommands(program: Command): void {
           process.exit(1);
         }
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          boardAddress,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        exitWithFailure(error, startTime, { boardAddress });
       }
     });
 
@@ -1833,9 +1772,7 @@ export function registerS1TTXXCommands(program: Command): void {
       const index = parseInt(options.index);
       const slotMapping = mapSlotToBoard(index);
       try {
-        const port = await selectPort();
-        const service = new SerialService(port);
-        await service.connect();
+        const service = await openStation();
 
         const command = new PbFwuExitCommand(service);
         const response = await command.execute(
@@ -1850,31 +1787,17 @@ export function registerS1TTXXCommands(program: Command): void {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: response.success
-            ? null
-            : {
-                code: response.status,
-                message: getStatusMessage(response.status),
-              },
+          ...deviceOutcome(response),
         };
         logger.log(JSON.stringify(result, null, 2));
 
         await service.disconnect();
       } catch (error) {
-        const result = {
-          success: false,
-          executionTimeMs: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
+        exitWithFailure(error, startTime, {
           slotIndex: index,
           boardAddress: slotMapping.boardAddress,
           slotInBoard: slotMapping.slotInBoard,
-          error: {
-            code: -1,
-            message: error instanceof Error ? error.message : "Unknown error",
-          },
-        };
-        logger.log(JSON.stringify(result, null, 2));
-        process.exit(1);
+        });
       }
     });
 }

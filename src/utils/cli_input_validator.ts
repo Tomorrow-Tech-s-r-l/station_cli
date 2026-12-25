@@ -1,3 +1,4 @@
+import { InvalidArgumentError } from "commander";
 import { SLOT_INDEX_MINIMUM } from "./constants";
 import { getSlotIndexMaximum } from "./model";
 
@@ -14,7 +15,7 @@ export function cliInputValidatorIndex(value: string): string {
     index < SLOT_INDEX_MINIMUM ||
     index > getSlotIndexMaximum()
   ) {
-    throw new Error(
+    throw new InvalidArgumentError(
       `Index value must be between minimum ${SLOT_INDEX_MINIMUM} and maximum ${getSlotIndexMaximum()}`
     );
   }
@@ -29,7 +30,7 @@ export function cliInputValidatorIndex(value: string): string {
  */
 export function cliInputValidatorEnable(value: string): string {
   if (value !== "true" && value !== "false") {
-    throw new Error('Enable value must be either "true" or "false"');
+    throw new InvalidArgumentError('Enable value must be either "true" or "false"');
   }
   return value;
 }

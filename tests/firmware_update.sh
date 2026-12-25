@@ -27,6 +27,9 @@ else
     exit 1
 fi
 
+# Bench builds (build/…bin) are never published, so carry no release
+# signature: every flash below passes the dev-only --allow-unsigned, which
+# station-cli prints and logs. A <image>.sig next to the image is still verified.
 SLOT_INDEX_MINIMUM=1
 SLOT_INDEX_MAXIMUM=30
 DEFAULT_IMAGE_PATH="$SCRIPT_DIR/../../../firmware/P1TT2C-firmware/build/P1TT2C-firmware.bin"
@@ -84,7 +87,7 @@ LOG_FILE="$SCRIPT_DIR/firmware_update_${TIMESTAMP}.log"
 
     update_output=$("$EXECUTABLE" pb-firmware-update \
         -i "$index" \
-        --image "$image" \
+        --image "$image" --allow-unsigned \
         ${version:+--app-version "$version"} \
         --verbose 2>&1)
     update_rc=$?
