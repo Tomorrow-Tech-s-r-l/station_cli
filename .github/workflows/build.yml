@@ -77,11 +77,13 @@ jobs:
           fi
         shell: bash
 
+      # No `cache: npm`: these runners keep ~/.npm between jobs, so the
+      # GitHub cache only added its download and upload (up to 17 min a job)
+      # to an install that takes about one.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       # No actions/setup-python step for this leg: the arm64 builder is Debian 13,
       # and actions/python-versions publishes no arm64 asset for Debian 13, so
@@ -261,7 +263,6 @@ jobs:
         if: steps.token.outputs.ok == 'true'
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Build this CLI
         if: steps.token.outputs.ok == 'true'
