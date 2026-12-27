@@ -2,6 +2,7 @@ import { SerialService } from "../services/serial";
 import { SlotsCommand } from "../cli/commands/slots";
 import { StatusCommand } from "../cli/commands/status";
 import { PbFirmwareCommand } from "../cli/commands/pb_firmware";
+import { getStatusCode } from "../utils/status";
 import { mapBoardToSlot, mapSlotToBoard } from "../utils/slot_mapping";
 import { calculatePowerLevel, isLowVoltage } from "../utils/power_level";
 import {
@@ -10,6 +11,7 @@ import {
   PB_STATUS_CHARGING,
   SLOT_LOCKED,
 } from "../../utils/constants";
+import { errorMessage, thrownErrorCode } from "../../utils/command_error";
 import { getMaximumBoardAddress } from "../../utils/model";
 import { parseVersion } from "./version";
 import { InstalledTarget, SlotCondition } from "./types";
@@ -179,6 +181,7 @@ export async function readInterfaceVersion(
     const ok = response[2] === 0 && response.length > 3;
     if (!ok) {
       target.error = `Board did not return a version (status ${response[2]})`;
+      target.errorCode = versionErrorCode(response[2]);
       await probeBootloader(new FwuWire(service, stationTarget(boardAddress)), target);
       return target;
     }
@@ -189,11 +192,17 @@ export async function readInterfaceVersion(
       target.error = `Unparseable version string "${target.versionRaw}"`;
     }
   } catch (e) {
-    target.error = e instanceof Error ? e.message : String(e);
+    target.error = errorMessage(e);
+    target.errorCode = thrownErrorCode(e);
     await probeBootloader(new FwuWire(service, stationTarget(boardAddress)), target);
   }
 
   return target;
+}
+
+/** Token for a version read that brought no version, even if it said OK. */
+function versionErrorCode(status: number): string {
+  return status === 0 ? "INVALID_RESPONSE" : getStatusCode(status);
 }
 
 /**
@@ -211,6 +220,7 @@ async function probeBootloader(wire: FwuWire, target: InstalledTarget): Promise<
     if (hello.success && hello.data.length > 0) {
       target.inBootloader = true;
       target.error = "application not running; bootloader answering (no valid application)";
+      target.errorCode = "IN_BOOTLOADER";
     }
   } catch {
     // no bootloader either: genuinely unreachable
@@ -344,6 +354,7 @@ async function enrichWithPackVersion(
     target.status = r.status;
     if (!r.success || !r.info) {
       target.error = `Powerbank did not return a version (status ${r.status})`;
+      target.errorCode = versionErrorCode(r.status);
       // Probed on every failure, a pogo timeout (0x01) included: a pack
       // resident in its bootloader does not answer the application's FW_VER
       // at all, so the board reports a timeout, and HELLO is the only way to
@@ -360,6 +371,7 @@ async function enrichWithPackVersion(
       target.error = `Unparseable version string "${target.versionRaw}"`;
     }
   } catch (e) {
-    target.error = e instanceof Error ? e.message : String(e);
+    target.error = errorMessage(e);
+    target.errorCode = thrownErrorCode(e);
   }
 }

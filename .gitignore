@@ -18,3 +18,8 @@ station_cli.wiki/
 # the executable.
 /metadata.json
 /bundle/
+
+# Never commit a private key (the release-signing key lives only in the
+# RELEASE_SIGNING_KEY secret). keys/release-signing.pub is the public half.
+*.key
+*.pem

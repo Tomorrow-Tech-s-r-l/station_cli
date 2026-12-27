@@ -1,3 +1,4 @@
+import { CommandFailure, CommandOutcome } from "../../utils/command_error";
 import {
   STATUS_OK,
   STATUS_TIMEOUT,
@@ -50,3 +51,17 @@ export const getStatusCode = (status: number): string => {
       return `ERR_UNKNOWN_${status}`;
   }
 };
+
+/** Fields for a command the device answered: null on success. */
+export function deviceOutcome(response: { success: boolean; status: number }): CommandOutcome {
+  if (response.success) return { errorCode: null, error: null };
+  return {
+    errorCode: getStatusCode(response.status),
+    error: { code: response.status, message: getStatusMessage(response.status) },
+  };
+}
+
+/** Fields for an answer that was accepted by the device but cannot be decoded. */
+export function malformedResponse(status: number, message: string): CommandFailure {
+  return { errorCode: "INVALID_RESPONSE", error: { code: status, message } };
+}

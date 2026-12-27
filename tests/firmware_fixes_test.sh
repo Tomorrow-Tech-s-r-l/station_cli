@@ -38,6 +38,9 @@ else
     exit 1
 fi
 
+# Bench builds (build/…bin) are never published, so carry no release
+# signature: every flash below passes the dev-only --allow-unsigned, which
+# station-cli prints and logs. A <image>.sig next to the image is still verified.
 SLOT_INDEX_MINIMUM=1
 SLOT_INDEX_MAXIMUM=30
 BOARD_ADDRESS_MINIMUM=0
@@ -170,7 +173,7 @@ test_pb_fwu_powercycle() {
         echo "=========================================="
         press_enter "Watch verbose output — kill power partway through the chunk loop."
         run_cli "PB_FWU (expect interruption)" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         if [ "$LAST_RC" -eq 0 ] && [ "$LAST_SUCCESS" = "true" ]; then
             echo "[WARN] FWU finished without being interrupted — try again, kill earlier."
         else
@@ -193,7 +196,7 @@ test_pb_fwu_powercycle() {
 
         echo "Attempting recovery FWU to confirm the device is fully usable ..."
         run_cli "recovery PB_FWU" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         if [ "$LAST_SUCCESS" = "true" ]; then
             echo "[OK] Recovery FWU completed."
         else
@@ -207,7 +210,7 @@ test_pb_fwu_powercycle() {
         echo "=========================================="
         press_enter "Watch output — kill power right when the chunk loop ends and FINISH/CRC begins."
         run_cli "PB_FWU (expect FINISH interruption)" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         if [ "$LAST_RC" -eq 0 ] && [ "$LAST_SUCCESS" = "true" ]; then
             echo "[WARN] FWU finished without being interrupted — try again."
         else
@@ -227,7 +230,7 @@ test_pb_fwu_powercycle() {
         echo ""
         echo "Final recovery FWU ..."
         run_cli "final recovery PB_FWU" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         [ "$LAST_SUCCESS" = "true" ] && echo "[OK] Recovered." || echo "[FAIL] Could not recover."
 
         echo ""
@@ -323,13 +326,13 @@ test_pb_fwu_back_to_back() {
         echo ""
 
         run_cli "FWU #1" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         local first="$LAST_SUCCESS"
 
         sleep_ms 500
 
         run_cli "FWU #2 (back-to-back)" pb-firmware-update \
-            -i "$slot" --image "$image" --app-version "$version" --verbose
+            -i "$slot" --image "$image" --allow-unsigned --app-version "$version" --verbose
         local second="$LAST_SUCCESS"
 
         if [ "$first" = "true" ] && [ "$second" = "true" ]; then
@@ -363,7 +366,7 @@ test_station_fwu_powercycle() {
         # Phase A — DATA -----------------------------------------------
         press_enter "Phase A: kill station power partway through DATA phase."
         run_cli "station FWU (expect DATA interruption)" firmware-update \
-            -b "$board" --image "$image" --app-version "$version" --verbose
+            -b "$board" --image "$image" --allow-unsigned --app-version "$version" --verbose
         [ "$LAST_SUCCESS" = "true" ] && echo "[WARN] not interrupted, retry" \
                                      || echo "[OK-EXPECTED] interrupted in DATA"
 
@@ -375,14 +378,14 @@ test_station_fwu_powercycle() {
                                      || echo "[FAIL] BL silent"
 
         run_cli "recovery station FWU" firmware-update \
-            -b "$board" --image "$image" --app-version "$version" --verbose
+            -b "$board" --image "$image" --allow-unsigned --app-version "$version" --verbose
         [ "$LAST_SUCCESS" = "true" ] && echo "[OK] recovered" \
                                      || echo "[FAIL] could not recover"
 
         # Phase B — FINISH ---------------------------------------------
         press_enter "Phase B: kill station power during FINISH/CRC phase."
         run_cli "station FWU (expect FINISH interruption)" firmware-update \
-            -b "$board" --image "$image" --app-version "$version" --verbose
+            -b "$board" --image "$image" --allow-unsigned --app-version "$version" --verbose
         [ "$LAST_SUCCESS" = "true" ] && echo "[WARN] not interrupted, retry" \
                                      || echo "[OK-EXPECTED] interrupted in FINISH"
 
@@ -394,7 +397,7 @@ test_station_fwu_powercycle() {
                                      || echo "[FAIL] BL silent after FINISH kill"
 
         run_cli "final recovery station FWU" firmware-update \
-            -b "$board" --image "$image" --app-version "$version" --verbose
+            -b "$board" --image "$image" --allow-unsigned --app-version "$version" --verbose
         [ "$LAST_SUCCESS" = "true" ] && echo "[OK] final recovery ok" \
                                      || echo "[FAIL] final recovery failed"
     } 2>&1 | tee "$log"

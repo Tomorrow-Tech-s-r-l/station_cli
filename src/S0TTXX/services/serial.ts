@@ -1,5 +1,6 @@
 import { SerialPort } from "serialport";
 import { debug } from "../../utils/debug";
+import { portOpenFailed } from "../../utils/link_error";
 import { BAUD_RATE } from "../../utils/constants";
 import { serialTrace } from "../../utils/serial_trace";
 import { Envelope, parseEnvelopeLine } from "../protocol/envelope";
@@ -47,7 +48,7 @@ export class SerialService {
       this.port.open((err: any) => {
         if (err) {
           debug.error("Connection failed:", err);
-          reject(err);
+          reject(portOpenFailed(this.portPath, err));
           return;
         }
 
