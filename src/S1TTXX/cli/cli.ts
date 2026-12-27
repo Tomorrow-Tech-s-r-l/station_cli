@@ -44,7 +44,7 @@ import {
   isLowVoltage,
   reportedPowerLevel,
 } from "../utils/power_level";
-import { selectChargingSlot } from "../utils/charge_schedule";
+import { ChargeCandidate, selectChargingSlot } from "../utils/charge_schedule";
 import {
   RestingVoltage,
   REST_RECORD_KEEP_MS,
@@ -330,18 +330,11 @@ export async function runS1TTXXSlots(
             debug.success("Slots status: ", slotsInfo);
 
             // Phase 1: Collect slot information for this board
-            const boardSlots: Array<{
-              slotIndex: number;
-              isPowerbankPresent: boolean;
-              powerBankInfo: any;
-              powerLevel: number;
-              packVoltageMv: number;
-              needsCharging: boolean;
-              holdOff: boolean;
-              rearmBlocked: boolean;
-              armedForMs: number | undefined;
-              resting: RestingVoltage | null;
-            }> = [];
+            // Each slot as the charge selection sees it, plus the voltage
+            // reading Phase 3 records in the charge scan state.
+            const boardSlots: Array<
+              ChargeCandidate & { resting: RestingVoltage | null }
+            > = [];
 
             for (let j = 0; j <= MAXIMUM_SLOT_ADDRESS; j++) {
               const isPowerbankPresent = slotsInfo.lockedSlots[j] == SLOT_LOCKED;
@@ -474,6 +467,11 @@ export async function runS1TTXXSlots(
                 }
               }
 
+              // This pack's record from the previous scan (rest_voltage.ts).
+              const restRecord =
+                powerBankInfo !== null
+                  ? restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)]
+                  : undefined;
               boardSlots.push({
                 slotIndex: j,
                 isPowerbankPresent,
@@ -482,18 +480,8 @@ export async function runS1TTXXSlots(
                 packVoltageMv,
                 needsCharging,
                 holdOff: resting?.holdOff ?? false,
-                rearmBlocked:
-                  powerBankInfo !== null &&
-                  rearmBlocked(
-                    restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)],
-                    startTime
-                  ),
-                armedForMs: armedForMs(
-                  powerBankInfo !== null
-                    ? restStore[restKey(mapBoardToSlot(i, j), powerBankInfo?.serial)]
-                    : undefined,
-                  startTime
-                ),
+                rearmBlocked: rearmBlocked(restRecord, startTime),
+                armedForMs: armedForMs(restRecord, startTime),
                 resting,
               });
             }
