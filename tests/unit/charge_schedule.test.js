@@ -251,3 +251,28 @@ test("the once-a-turn rule leaves packs that show a need for charge alone", () =
   const charging = { ...pack(3, PB_STATUS_CHARGING, 90, 13775), packVoltageMv: 0, rearmBlocked: true };
   assert.equal(selectChargingSlot([charging]), 3);
 });
+
+// --- Priority 1: a charging pack keeps the charger ---------------------------
+const { CHARGE_HOLD_MAX_MS } = require("../../dist/utils/constants");
+
+test("a CHARGING pack whose counter reads full is kept while the hold lasts", () => {
+  const charging = { ...pack(1, PB_STATUS_CHARGING, 100, 13725), packVoltageMv: 0 };
+  charging.powerBankInfo.totalCharge = 13593;
+  const waiting = { ...pack(4, PB_STATUS_PLUGGED_IN, 0, 10625), packVoltageMv: 0 };
+  // Armed 5 minutes ago: kept.
+  assert.equal(selectChargingSlot([{ ...charging, armedForMs: 5 * 60_000 }, waiting]), 1);
+  // At the cap: released to the waiting pack.
+  assert.equal(selectChargingSlot([{ ...charging, armedForMs: CHARGE_HOLD_MAX_MS }, waiting]), 4);
+  // No state (armed time unknown): the counter rule decides, as in 0.5.8.
+  assert.equal(selectChargingSlot([charging, waiting]), 4);
+});
+
+test("the hold never keeps a pack that is not CHARGING or is under the floor", () => {
+  const plugged = { ...pack(1, PB_STATUS_PLUGGED_IN, 100, 14125), packVoltageMv: 0, armedForMs: 60_000 };
+  const waiting = { ...pack(4, PB_STATUS_PLUGGED_IN, 0, 10625), packVoltageMv: 0 };
+  // Not CHARGING: priority 2 decides (the lower level wins on turn 0).
+  assert.equal(selectChargingSlot([plugged, waiting], { chargingEnabled: true, nowMs: 1 }), 4);
+  // Under the deep-discharge floor: never armed.
+  const deep = { ...pack(2, PB_STATUS_CHARGING, 40, 12025), packVoltageMv: 8000, armedForMs: 60_000 };
+  assert.equal(selectChargingSlot([deep]), -1);
+});
