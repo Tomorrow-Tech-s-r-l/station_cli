@@ -99,7 +99,9 @@ on:
         type: string
         default: ''
   schedule:
-    - cron: '37 3 * * *'
+    # 19:37 UTC, not 03:37: GitHub starts our schedules about 8 hours late, so
+    # the night's run came at midday.
+    - cron: '37 19 * * *'
 
 permissions:
   contents: read
