@@ -228,20 +228,25 @@ jobs:
           else for e in ./*; do if [ -e "$e/.git" ]; then tidy "$e"; else rm -rf "$e"; fi; done; fi
 
   contract:
-    name: fw ${{ matrix.fw }} × pack ${{ matrix.pack }}
+    # One job for each firmware, with every pack: a job for each pair spent more
+    # time on checkouts than on the test, and its 200 jobs kept every x64 runner
+    # of the organization busy for 45 minutes.
+    name: fw ${{ matrix.fw }}
     needs: targets
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
+      # The other runners are for the pull requests that wait meanwhile.
+      max-parallel: 6
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     env:
-      LEG: station-cli ${{ inputs.cli_tag || github.ref_name }} × fw ${{ matrix.fw }} × pack ${{ matrix.pack }}
+      LEG: station-cli ${{ inputs.cli_tag || github.ref_name }} × fw ${{ matrix.fw }}
     steps:
       # (the runner context is not available in a job's env)
-      # The self-hosted workspace persists between runs, and pack /
-      # pack-harness are only checked out when this leg docks a pack: drop
-      # an older run's trees so they are never taken for this leg's.
+      # The self-hosted workspace persists between runs: drop an older run's
+      # trees (and the pack worktrees of pack-harness) so they are never taken
+      # for this job's.
       - name: Work folders
         run: |
           echo "OUT=$RUNNER_TEMP/fw-contract" >> "$GITHUB_ENV"
@@ -338,42 +343,17 @@ jobs:
           path: fw
           token: ${{ secrets.RELEASE_TOKEN }}
 
-      # The pack the simulated station docks: the P1TT2C tree at this leg's
-      # ref. A harness that cannot build packs from a P1TT2C tree yet ignores
-      # it, and the leg then records no pack context.
+      # The packs the simulated station docks. sim/pack_sim here builds every pack tree, older tags included; each
+      # pack is a worktree of this clone, so it needs the tags and branches.
       - uses: actions/checkout@v4
-        if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == '' && matrix.pack_ref != ''
-        with:
-          repository: ${{ env.PACK_REPO }}
-          ref: ${{ matrix.pack_ref }}
-          path: pack
-          token: ${{ secrets.RELEASE_TOKEN }}
-
-      # The P1TT2C checkout whose sim/pack_sim builds the pack: release tags
-      # older than sim/ have none (same var as S1TTXX's cli_contract.yml).
-      - uses: actions/checkout@v4
-        if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == '' && matrix.pack_ref != ''
+        if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == ''
         with:
           repository: ${{ env.PACK_REPO }}
           ref: ${{ vars.PACK_HARNESS_REF || 'development' }}
           path: pack-harness
+          fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
 
-      - name: Pack under test
-        id: pack
-        if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == ''
-        run: |
-          if [ -d pack ] && [ -f pack-harness/sim/pack_sim/build.sh ] && grep -q PACK_SRC harness/tests/cli_contract/*.sh; then
-            { echo "used=true"; echo "ref=$(git -C pack rev-parse HEAD)"; } >> "$GITHUB_OUTPUT"
-          else
-            [ -d pack ] && echo "::notice::harness@$HARNESS_REF does not build packs from a P1TT2C tree yet — its own pack is used"
-            { echo "used=false"; echo "ref="; } >> "$GITHUB_OUTPUT"
-          fi
-          echo "fw_sha=$(git -C fw rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # main / development: the executable build.yml just made, the file the
-      # release ships. A dispatch with cli_tag: that published release.
-      # Elsewhere: this checkout, built by the harness.
       - uses: actions/download-artifact@v4
         if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == '' && inputs.cli_artifact != ''
         with:
@@ -389,94 +369,23 @@ jobs:
           mkdir -p "$OUT/bin"
           node harness/tests/cli_contract/release.js download "$GITHUB_REPOSITORY" "$CLI_TAG" station-cli-linux-x64 "$OUT/bin/station-cli-linux-x64"
 
-      # Compiled in a container, statically and as the runner user, so it
-      # needs no toolchain on the runner and leaves no root-owned files. A
-      # release tree the harness cannot build is "not tested" (UNKNOWN in the
-      # evidence), never a failure of this CLI; a branch that does not build is.
-      - name: Build station_sim (firmware protocol code)
-        id: sim
+      - name: Run this CLI's commands against the firmware, with every pack
         if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == ''
         env:
-          PACK_USED: ${{ steps.pack.outputs.used }}
-          FW_TAG: ${{ steps.fw.outputs.tag }}
-        run: |
-          # pack_sim too, when the harness docks real packs: run.sh needs a
-          # prebuilt one, as the runner has no C toolchain.
-          for i in 1 2 3; do
-            docker run --rm --user "$(id -u):$(id -g)" \
-              -v "${PWD}:/w:ro" -v "$OUT:/out" -w /w -e FW_SRC=/w/fw gcc:13 \
-              sh harness/tests/cli_contract/build_sim.sh /out/station_sim -static \
-              && { [ "$PACK_USED" != "true" ] || docker run --rm --user "$(id -u):$(id -g)" \
-                     -v "${PWD}:/w:ro" -v "$OUT:/out" -w /w -e PACK_SRC=/w/pack gcc:13 \
-                     sh pack-harness/sim/pack_sim/build.sh /out/pack_sim -static; } && exit 0
-            echo "::warning::station_sim build attempt $i failed, retrying"
-            sleep $((i * 15))
-          done
-          if [ -n "$FW_TAG" ]; then
-            echo "::warning::the harness cannot build $FW_TAG — reported as not tested"
-            echo "$LEG: not tested (harness cannot build $FW_TAG)" > "$REPORTS/leg.skipped"
-            echo "skip=harness@$HARNESS_REF cannot build $FW_TAG" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          exit 1
-
-      - name: Run this CLI's commands against the firmware
-        if: steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == '' && steps.sim.outputs.skip == ''
-        env:
-          STATION_SIM: ${{ env.OUT }}/station_sim
-          FW_SRC: fw
-          PACK_SRC: ${{ steps.pack.outputs.used == 'true' && 'pack' || '' }}
-          PACK_SIM: ${{ steps.pack.outputs.used == 'true' && format('{0}/pack_sim', env.OUT) || '' }}
-          CLI_ARTIFACT: ${{ inputs.cli_artifact }}
-          CLI_TAG: ${{ inputs.cli_tag }}
+          FW_NAME: ${{ matrix.fw }}
           FW_LABEL: ${{ steps.fw.outputs.label }}
-          PACK_LABEL: ${{ matrix.pack }}
-        run: |
-          if [ -f "$OUT/bin/station-cli-linux-x64" ]; then
-            CLI="$OUT/bin/station-cli-linux-x64"
-            CLI_LABEL="${CLI_TAG:-${GITHUB_REF_NAME} ${GITHUB_SHA:0:7}}, linux-x64 executable"
-          else
-            CLI=cli
-            CLI_LABEL="${GITHUB_REF_NAME} ${GITHUB_SHA:0:7}"
-          fi
-          # A failing pair is a verdict (the evidence), not a broken leg: the
-          # report job's gate decides what turns the run red.
-          sh harness/tests/cli_contract/run.sh "$CLI" --label "$CLI_LABEL" --fw-label "$FW_LABEL × pack $PACK_LABEL" \
-            --report "$REPORTS/leg.json" --summary "$GITHUB_STEP_SUMMARY" \
-            || [ -f "$REPORTS/leg.json" ]
-
-      # A leg that died before the checks ran still shows up in the table.
-      - name: Mark a leg without a report
-        if: always() && steps.token.outputs.ok == 'true' && steps.fw.outputs.skip == '' && steps.sim.outputs.skip == ''
-        run: |
-          mkdir -p "$REPORTS"
-          [ -f "$REPORTS/leg.json" ] || echo "$LEG ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" > "$REPORTS/leg.missing"
-
-      # This leg as one compat-evidence result: ok (with its checks),
-      # missing (died before reporting) or skipped (not tested).
-      # A branch side whose commit was never read (the leg died first) is
-      # named by the branch. The CLI's commit is this run's only when this
-      # run built it: a dispatched cli_tag is a release made from another
-      # commit, identified by its tag and the executable's sha256.
-      - name: Evidence
-        if: always() && steps.token.outputs.ok == 'true'
-        env:
-          SKIP: ${{ steps.fw.outputs.skip || steps.sim.outputs.skip }}
           FW_TAG: ${{ steps.fw.outputs.tag }}
-          FW_SHA: ${{ steps.pack.outputs.fw_sha }}
-          FW_REF: ${{ matrix.fw_ref }}
-          CLI_TAG: ${{ inputs.cli_tag }}
+          PACKS: ${{ toJSON(matrix.packs) }}
           CLI_ARTIFACT: ${{ inputs.cli_artifact }}
-          PACK_TAG: ${{ steps.pack.outputs.used == 'true' && matrix.pack_tag || '' }}
-          PACK_SHA: ${{ steps.pack.outputs.ref }}
+          CLI_TAG: ${{ inputs.cli_tag }}
+        run: bash cli/scripts/contract-firmware.sh
+
+      # A job that died before its legs reported still shows up in the table.
+      - name: Mark a job without a report
+        if: failure() || cancelled()
         run: |
-          skipped=()
-          [ -n "$SKIP" ] && skipped=(--skipped "$SKIP")
-          cli_ref="$GITHUB_SHA"
-          [ -n "$CLI_TAG" ] && [ -z "$CLI_ARTIFACT" ] && cli_ref=""
-          node cli/scripts/contract-evidence.js leg --out "$REPORTS/result.json" --report "$REPORTS/leg.json" "${skipped[@]}" \
-            --fw-tag "$FW_TAG" --fw-ref "${FW_SHA:-$FW_REF}" --cli-tag "$CLI_TAG" --cli-ref "$cli_ref" \
-            --cli-file "$OUT/bin/station-cli-linux-x64" --pack-tag "$PACK_TAG" --pack-ref "$PACK_SHA"
+          mkdir -p "$REPORTS/job"
+          echo "$LEG ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)" > "$REPORTS/job/leg.missing"
 
       - uses: actions/upload-artifact@v4
         if: always()
