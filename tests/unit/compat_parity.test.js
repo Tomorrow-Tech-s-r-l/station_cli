@@ -51,13 +51,22 @@ const SOURCES = {
   interface: { provider: "github", repo: "Tomorrow-Tech-s-r-l/S1TTXX-firmware" },
   powerbank: { provider: "github", repo: "Tomorrow-Tech-s-r-l/P1TT2C-firmware" },
 };
+// Every release publishes its image's detached signature (SUM-2): selection
+// passes over unsigned releases, which is covered in compat_catalog.test.js;
+// these tests are about the compatibility rules alone.
 function githubReleases(name, family) {
-  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => ({
-    tag_name: r.tagName,
-    draft: r.isDraft,
-    prerelease: r.isPrerelease,
-    assets: [{ name: `${family}-firmware-${r.tagName.replace(/^(dev-)?v/, "")}.bin`, url: `https://api.github.com/assets/${i}`, size: 100 + i }],
-  }));
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, "releases", `${name}.json`), "utf8")).map((r, i) => {
+    const image = `${family}-firmware-${r.tagName.replace(/^(dev-)?v/, "")}.bin`;
+    return {
+      tag_name: r.tagName,
+      draft: r.isDraft,
+      prerelease: r.isPrerelease,
+      assets: [
+        { name: image, url: `https://api.github.com/assets/${i}`, size: 100 + i },
+        { name: `${image}.sig`, url: `https://api.github.com/assets/sig${i}`, size: 64 },
+      ],
+    };
+  });
 }
 const boards = githubReleases("S1TTXX-firmware", "S1TTXX");
 const packs = githubReleases("P1TT2C-firmware", "P1TT2C");

@@ -1,6 +1,7 @@
 import { SerialService } from "../../services/serial";
 import { SerialMessage, CommandResponse } from "../../protocol/types";
 import { debug } from "../../../utils/debug";
+import { LinkError } from "../../../utils/link_error";
 import {
   CMD_STATUS_CODE,
   CMD_SET_CHARGE_CODE,
@@ -133,7 +134,11 @@ export abstract class BaseCommand {
 
       return result!;
     } catch (error) {
-      console.error("Command execution failed:", error);
+      // A link failure explains itself; the stack is only useful for a bug.
+      console.error(
+        "Command execution failed:",
+        error instanceof LinkError ? `Error: ${error.message}` : error
+      );
       debug.slotRequestEnd();
       throw error;
     }

@@ -12,8 +12,8 @@
  *     [--fw-refs '<json list>']  explicit refs (dispatch input); overrides --fw-targets
  *
  * Prints {"include": [...]} for `strategy.matrix` (and the legs, readably,
- * on stderr). Each leg:
- *   {fw, fw_ref, fw_tag, pack, pack_ref, pack_tag}
+ * on stderr): one job for each firmware, with all its packs:
+ *   {fw, fw_ref, fw_tag, packs: [{pack, pack_ref, pack_tag}]}
  * `fw_tag` / `pack_tag` are set only for releases: a branch build is tested
  * (it gates CI) but never produces a compatibility floor.
  *
@@ -87,23 +87,13 @@ function buildMatrix(opts) {
   // Without release-compatibility-cli, the pack branches alone (never a floor).
   const packs = [...opts.packBranches, ...(opts.packTargets || [])].map(entry);
 
-  const seen = new Set();
-  const include = [];
-  for (const f of fw) {
-    for (const p of packs) {
-      const key = `${f.ref}|${p.ref}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      include.push({
-        fw: f.label,
-        fw_ref: f.ref,
-        fw_tag: f.tag ?? "",
-        pack: p.label,
-        pack_ref: p.ref,
-        pack_tag: p.tag ?? "",
-      });
-    }
-  }
+  const unique = (axis) => [...new Map(axis.map((e) => [e.ref, e])).values()];
+  const include = unique(fw).map((f) => ({
+    fw: f.label,
+    fw_ref: f.ref,
+    fw_tag: f.tag ?? "",
+    packs: unique(packs).map((p) => ({ pack: p.label, pack_ref: p.ref, pack_tag: p.tag ?? "" })),
+  }));
   return { include };
 }
 
@@ -131,6 +121,6 @@ if (require.main === module) {
     fwBranches: list(opt("--fw-branches") ?? "development,main"),
     packBranches: list(opt("--pack-branches") ?? "development"),
   });
-  for (const l of matrix.include) console.error(`leg: fw ${l.fw} × pack ${l.pack}`);
+  for (const l of matrix.include) for (const p of l.packs) console.error(`leg: fw ${l.fw} × pack ${p.pack}`);
   process.stdout.write(JSON.stringify(matrix) + "\n");
 }

@@ -1,0 +1,12 @@
+# osv-scanner configuration (EN 18031-1 GEC-1). Read by the vuln-scan job of
+# .github/workflows/build.yml with --config.
+#
+# Ignores are a last resort: prefer a VEX statement in
+# security/vex.openvex.json (it is scoped to one package and carries a
+# justification). Every ignore here MUST have a reason and an ignoreUntil
+# date; scripts/vuln-gate.js fails the build otherwise. Example:
+#
+# [[IgnoredVulns]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# ignoreUntil = 2027-03-01T00:00:00Z
+# reason = "Only reachable through <path>, which station-cli never calls; upstream fix pending"

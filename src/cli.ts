@@ -24,6 +24,7 @@ import { cliInputValidatorIndex } from "./utils/cli_input_validator";
 import { convertFrame } from "./S1TTXX/cli/commands/convert";
 import { registerConfigCommands } from "./config/cli";
 import { registerCapabilitiesCommand } from "./capabilities";
+import { registerVerifySignatureCommand } from "./verify_signature";
 import { takeFlag } from "./utils/argv";
 import { setPortOverride, pickPort } from "./utils/port_selector";
 import { setRawMode, setNoRetryMode } from "./utils/test_modes";
@@ -109,6 +110,8 @@ registerS0TTXXCommands(program);
 registerConfigCommands(program);
 // What this binary supports, for callers that probe instead of comparing versions.
 registerCapabilitiesCommand(program);
+// SUM-2: check a release signature with the pinned key (release self-check).
+registerVerifySignatureCommand(program);
 
 // Unified routed commands
 interface RoutedOptions {
@@ -253,7 +256,7 @@ const COMMAND_GROUPS: Record<string, string[]> = {
     "fw-status", "fw-plan", "fw-apply",
     "firmware-update", "fwu-enter", "fwu-hello", "fwu-exit",
     "pb-firmware-update", "pb-enter-boot", "pb-fwu-hello", "pb-fwu-exit",
-    "ports", "config", "capabilities",
+    "ports", "config", "capabilities", "verify-signature",
   ],
   [TESTING]: ["pb-firmware", "pb-link-stats", "pb-link-attempts", "convert"],
   [EXPERIMENTAL]: ["s0ttxx-query", "s0ttxx-unlock"],

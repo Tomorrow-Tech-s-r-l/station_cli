@@ -17,24 +17,26 @@ test("targets: compat targets × packs, branches never get a tag", () => {
     fwBranches: ["development", "main"],
     packBranches: ["development"],
   });
-  assert.equal(m.include.length, 4 * 2);
-  const dev = m.include.find((l) => l.fw === "development" && l.pack === "development");
-  assert.deepEqual(dev, { fw: "development", fw_ref: "development", fw_tag: "", pack: "development", pack_ref: "development", pack_tag: "" });
-  const rel = m.include.find((l) => l.fw === "dev-v3.2.0" && l.pack === "v3.0.2");
+  assert.equal(m.include.length, 4, "one job for each firmware");
+  assert.ok(m.include.every((l) => l.packs.length === 2), "with every pack");
+  const dev = m.include.find((l) => l.fw === "development");
+  assert.deepEqual([dev.fw_ref, dev.fw_tag], ["development", ""]);
+  assert.deepEqual(dev.packs[0], { pack: "development", pack_ref: "development", pack_tag: "" });
+  const rel = m.include.find((l) => l.fw === "dev-v3.2.0");
   assert.equal(rel.fw_tag, "dev-v3.2.0");
-  assert.equal(rel.pack_tag, "v3.0.2");
+  assert.equal(rel.packs[1].pack_tag, "v3.0.2");
 });
 
 test("targets: without release-compatibility-cli the legacy selectors and the pack branch", () => {
   // The harness has no pack of its own any more (run.sh needs PACK_SRC).
   const m = buildMatrix({ fwBranches: ["development", "main"], packBranches: ["development"] });
   assert.deepEqual(m.include.map((l) => l.fw), ["development", "main", "release", "dev-release"]);
-  assert.ok(m.include.every((l) => l.pack === "development" && l.pack_ref === "development" && l.pack_tag === ""));
+  assert.ok(m.include.every((l) => l.packs.length === 1 && l.packs[0].pack_ref === "development" && l.packs[0].pack_tag === ""));
 });
 
 test("targets: explicit firmware refs keep the pack targets", () => {
   const m = buildMatrix({ fwRefs: ["v3.0.3"], packTargets: ["v3.0.2"], fwBranches: ["development"], packBranches: ["development"] });
-  assert.deepEqual(m.include.map((l) => `${l.fw}×${l.pack}`), ["v3.0.3×development", "v3.0.3×v3.0.2"]);
+  assert.deepEqual(m.include.flatMap((l) => l.packs.map((p) => `${l.fw}×${p.pack}`)), ["v3.0.3×development", "v3.0.3×v3.0.2"]);
 });
 
 test("targets: the shapes `compat targets` may print", () => {
@@ -54,7 +56,8 @@ test("targets: `compat resolve` (every release) gives every tag, the oldest incl
   assert.deepEqual(tagsFrom(resolved).sort(), real.map((r) => r.tagName).sort());
   assert.ok(tagsFrom(resolved).includes("v2.0.0"), "boards older than the harness's first buildable tree are listed too");
   const m = buildMatrix({ fwTargets: tagsFrom(resolved), packTargets: ["v3.0.2", "v2.0.0"], fwBranches: ["development"], packBranches: ["development"] });
-  assert.equal(m.include.length, (real.length + 1) * 3);
+  assert.equal(m.include.length, real.length + 1);
+  assert.ok(m.include.every((l) => l.packs.length === 3));
 });
 
 const report = (checks) => ({ checks });

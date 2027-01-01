@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { SerialService } from "../services/serial";
 import { SlotsCommand } from "./commands/slots";
 import { UnlockCommand } from "./commands/unlock";
-import { logger } from "../../utils/logger";
+import { logThrown } from "../../utils/command_error";
 import { SLOT_INDEX_MINIMUM } from "../../utils/constants";
 import { cliInputValidatorIndex } from "../../utils/cli_input_validator";
 import { getSlotIndexMaximum } from "../../utils/model";
@@ -18,18 +18,27 @@ async function resolvePort(portOpt?: string): Promise<string> {
   return portOpt && portOpt.length > 0 ? portOpt : await selectPort();
 }
 
-/** Query the slot map on an S0TTXX gateway. */
-export async function runS0TTXXSlots(portOpt?: string): Promise<void> {
-  const service = new SerialService(await resolvePort(portOpt));
+/** Run `action` on a connected gateway; a failure is one stderr line, exit 1. */
+async function withGateway(
+  portOpt: string | undefined,
+  action: (service: SerialService) => Promise<void>
+): Promise<void> {
+  let service: SerialService | null = null;
   try {
+    service = new SerialService(await resolvePort(portOpt));
     await service.connect();
-    await new SlotsCommand(service).execute();
+    await action(service);
   } catch (error) {
-    logger.error("Slots error:", error);
+    logThrown(error);
     process.exit(1);
   } finally {
-    await service.disconnect();
+    await service?.disconnect();
   }
+}
+
+/** Query the slot map on an S0TTXX gateway. */
+export async function runS0TTXXSlots(portOpt?: string): Promise<void> {
+  await withGateway(portOpt, (service) => new SlotsCommand(service).execute());
 }
 
 /** Unlock a slot on an S0TTXX gateway. */
@@ -37,16 +46,7 @@ export async function runS0TTXXUnlock(
   index: number,
   portOpt?: string
 ): Promise<void> {
-  const service = new SerialService(await resolvePort(portOpt));
-  try {
-    await service.connect();
-    await new UnlockCommand(service).execute(index);
-  } catch (error) {
-    logger.error("Unlock error:", error);
-    process.exit(1);
-  } finally {
-    await service.disconnect();
-  }
+  await withGateway(portOpt, (service) => new UnlockCommand(service).execute(index));
 }
 
 /**

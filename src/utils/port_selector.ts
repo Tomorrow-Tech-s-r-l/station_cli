@@ -1,4 +1,5 @@
 import { SerialPort } from "serialport";
+import { LinkError } from "./link_error";
 
 /** The subset of `SerialPort.list()` entries the selector looks at. */
 export interface PortCandidate {
@@ -90,9 +91,10 @@ export async function selectPort(): Promise<string> {
   const port = pickPort(ports);
   if (!port) {
     const seen = ports.map((p) => p.path).join(", ") || "none";
-    throw new Error(
+    throw new LinkError(
+      "PORT_NOT_FOUND",
       `No compatible serial port found (available: ${seen}). ` +
-        `Run "station-cli ports" and pass the station port with --port, e.g. --port COM3`
+        `Check that the USB cable or adapter is plugged into this computer, or run "station-cli ports" and pass the station port with --port, e.g. --port COM3`
     );
   }
   return port;

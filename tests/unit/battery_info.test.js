@@ -365,3 +365,23 @@ test("an unproven full is published as 0", () => {
     0
   );
 });
+
+test("a charging pack with no voltage is published at most at the assumed level", () => {
+  // Left CUTOFF a few minutes ago: counter resumed at 61%, cells nearly empty.
+  const recovering = { totalCharge: 14125, currentCharge: 12764, cutoffCharge: 10625, status: 3 };
+  assert.equal(reportedPowerLevel(61, recovering, 0), 30);
+  assert.equal(reportedPowerLevel(99, { ...recovering, currentCharge: 14100 }, undefined), 30);
+  // Below the assumed level it is published as counted: the cap never raises.
+  assert.equal(reportedPowerLevel(12, { ...recovering, currentCharge: 11050 }, 0), 12);
+});
+
+test("the charging cap leaves packs that are not charging, or show a voltage, alone", () => {
+  const counted = { totalCharge: 14125, currentCharge: 13231, cutoffCharge: 10625 };
+  // Same counter, charger finished or not started: published as counted.
+  for (const status of [1, 2, 4]) {
+    assert.equal(reportedPowerLevel(74, { ...counted, status }, 0), 74, `status=${status}`);
+  }
+  // Charging with a voltage: the voltage rules decide, not the cap.
+  assert.equal(reportedPowerLevel(74, { ...counted, status: 3 }, 16211), 74);
+  assert.equal(reportedPowerLevel(64, { ...counted, status: 3 }, 15921), 64);
+});

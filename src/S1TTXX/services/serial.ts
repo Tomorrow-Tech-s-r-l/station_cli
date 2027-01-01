@@ -1,6 +1,7 @@
 import { SerialPort } from "serialport";
 import { InterByteTimeoutParser } from "@serialport/parser-inter-byte-timeout";
 import { debug } from "../../utils/debug";
+import { describeTimeout, portDisconnected, portOpenFailed } from "../../utils/link_error";
 import { TransportProtocol } from "./transport";
 import { CommandFactory } from "../protocol/commands";
 import { SerialMessage } from "../protocol/types";
@@ -30,6 +31,12 @@ export class SerialService {
   private port: SerialPort | null = null;
   private parser: InterByteTimeoutParser | null = null;
   private responseResolver: ((value: Buffer) => void) | null = null;
+  private responseRejecter: ((error: Error) => void) | null = null;
+  // What the line has shown so far, to explain a timeout (see utils/link_error.ts).
+  private bytesSinceRequest = 0;
+  private bytesSinceOpen = 0;
+  private answeredBefore = false;
+  private portLost = false;
   private readonly responseTimeout = 5000; // 5 second timeout
   private readonly INTER_BYTE_TIMEOUT_MS = 50; // 5ms inter-byte timeout
   private sentAt = 0;
@@ -71,7 +78,7 @@ export class SerialService {
       this.port.open((err: any) => {
         if (err) {
           debug.error("Connection failed:", err);
-          reject(err);
+          reject(portOpenFailed(this.portPath, err));
           return;
         }
 
@@ -87,11 +94,26 @@ export class SerialService {
           new InterByteTimeoutParser({ interval: this.INTER_BYTE_TIMEOUT_MS })
         );
 
+        this.bytesSinceRequest = 0;
+        this.bytesSinceOpen = 0;
+        this.answeredBefore = false;
+        this.portLost = false;
+
+        // The OS dropped the port under us (adapter unplugged): fail the
+        // pending request now instead of letting it run into the timeout.
+        this.port.on("close", (err: any) => {
+          if (!err?.disconnected) return;
+          this.portLost = true;
+          this.responseRejecter?.(portDisconnected(this.portPath));
+        });
+
         // Flush any existing data
         this.port.flush();
 
         this.parser.on("data", (data: Buffer) => {
           debug.hex("Received raw data", data);
+          this.bytesSinceRequest += data.length;
+          this.bytesSinceOpen += data.length;
           if (isSerialTraceOn()) serialTrace(
             "rx",
             this.portPath,
@@ -102,6 +124,7 @@ export class SerialService {
           if (this.responseResolver) {
             const payload = TransportProtocol.parseFrame(data);
             if (payload) {
+              this.answeredBefore = true;
               debug.success(
                 "Successfully parsed response frame:",
                 payload.toString("hex")
@@ -133,12 +156,19 @@ export class SerialService {
     }
   }
 
+  /** A flush or write error: the adapter being gone, or the error as it is. */
+  private portError(err: any): Error {
+    const gone = this.portLost || err.disconnected || this.port?.isOpen === false;
+    return gone ? portDisconnected(this.portPath) : err;
+  }
+
   private async attemptSendMessage(message: SerialMessage): Promise<Buffer> {
     if (!this.port || !this.parser) {
       const error = new Error("Port not connected");
       debug.error("Send message failed:", error);
       throw error;
     }
+    if (this.portLost) throw portDisconnected(this.portPath);
 
     debug.info("Sending message:", {
       boardAddress: message.boardAddress,
@@ -149,7 +179,7 @@ export class SerialService {
     // Flush any existing data before sending
     await new Promise<void>((resolve, reject) => {
       this.port!.flush((err: any) => {
-        if (err) reject(err);
+        if (err) reject(this.portError(err));
         else resolve();
       });
     });
@@ -166,6 +196,7 @@ export class SerialService {
         `payload=[${hex(commandBuffer)}] frame=[${hex(frame)}]`
     );
     this.sentAt = performance.now();
+    this.bytesSinceRequest = 0;
 
     return await new Promise((resolve, reject) => {
       let timeoutId: NodeJS.Timeout;
@@ -173,11 +204,24 @@ export class SerialService {
       const cleanup = () => {
         clearTimeout(timeoutId);
         this.responseResolver = null;
+        this.responseRejecter = null;
+      };
+
+      this.responseRejecter = (error: Error) => {
+        cleanup();
+        reject(error);
       };
 
       timeoutId = setTimeout(() => {
         cleanup();
-        const error = new Error("Request timeout - no response received");
+        const error = describeTimeout({
+          portPath: this.portPath,
+          boardAddress: message.boardAddress,
+          timeoutMs: this.responseTimeout,
+          bytesSinceRequest: this.bytesSinceRequest,
+          bytesSinceOpen: this.bytesSinceOpen,
+          answeredBefore: this.answeredBefore,
+        });
         debug.error("Send message failed:", error);
         if (!this.quiet) rawTrace("TIMEOUT", `no reply after ${this.responseTimeout}ms`);
         reject(error);
@@ -223,7 +267,7 @@ export class SerialService {
         if (err) {
           cleanup();
           debug.error("Write failed:", err);
-          reject(err);
+          reject(this.portError(err));
           return;
         }
         debug.success("Frame written successfully");
